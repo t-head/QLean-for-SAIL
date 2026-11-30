@@ -282,8 +282,15 @@ class GPTQModifier(Modifier, QuantizationCalibrationMixin):
             ):
                 continue
             has_int4 = True
+            # The expert target regex also matches the linearized expert containers
+            # (ExpertMLP), which carry no weight and are never quantized; keep only
+            # nn.Linear so validate_int4_expert_modules sees real expert targets.
             int4_modules.update(
-                match_named_modules(model, scheme.targets, config.ignore)
+                (name, module)
+                for name, module in match_named_modules(
+                    model, scheme.targets, config.ignore
+                )
+                if isinstance(module, torch.nn.Linear)
             )
         if has_int4:
             validate_int4_expert_modules(model, int4_modules)

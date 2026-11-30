@@ -55,6 +55,24 @@ def int4_moe_model():
     return model
 
 
+def int4_moe_container_model():
+    # Real linearized MoE layout: mlp.experts is a ModuleList of per-expert
+    # containers (ExpertMLP), each holding gate/up/down nn.Linear. The expert
+    # target regex matches both the containers and the inner Linears.
+    model = torch.nn.Module()
+    model.mlp = torch.nn.Module()
+    experts = torch.nn.ModuleList()
+    for _ in range(2):
+        expert = torch.nn.Module()
+        expert.gate_proj = torch.nn.Linear(64, 32, bias=False)
+        expert.up_proj = torch.nn.Linear(64, 32, bias=False)
+        expert.down_proj = torch.nn.Linear(32, 64, bias=False)
+        experts.append(expert)
+    model.mlp.experts = experts
+    model.dense = torch.nn.Linear(64, 64, bias=False)
+    return model
+
+
 def test_int4_dense_selection_is_rejected_before_common_initialization(monkeypatch):
     model = int4_moe_model()
     modifier = GPTQModifier(scheme="INT4_CHANNEL", targets=["Linear"])
@@ -108,6 +126,40 @@ def test_int4_expert_only_selection_reaches_common_initialization(monkeypatch, k
     GPTQModifier(**kwargs).initialize_quantization(model)
 
     assert reached == [model]
+
+
+def test_int4_expert_container_targets_are_filtered_to_linears(monkeypatch):
+    # Regression: the expert target regex also matches the linearized expert
+    # containers (ExpertMLP), which carry no weight. initialize_quantization must
+    # keep only nn.Linear so validate_int4_expert_modules does not reject the
+    # containers as "non-expert" modules (the CLI GPTQ_INT4 path uses this regex).
+    from qlean.core.routes import GPTQ_EXPERT_TARGET
+
+    model = int4_moe_container_model()
+    captured = {}
+    real_validate = gptq_base.validate_int4_expert_modules
+
+    def spy_validate(selected_model, modules):
+        captured.update(modules)
+        return real_validate(selected_model, modules)
+
+    reached = []
+    monkeypatch.setattr(gptq_base, "validate_int4_expert_modules", spy_validate)
+    monkeypatch.setattr(
+        QuantizationCalibrationMixin,
+        "initialize_quantization",
+        lambda self, selected_model: reached.append(selected_model),
+    )
+
+    GPTQModifier(
+        scheme="INT4_CHANNEL", targets=[GPTQ_EXPERT_TARGET]
+    ).initialize_quantization(model)
+
+    assert reached == [model]
+    # 2 experts x 3 projections, containers excluded
+    assert len(captured) == 6
+    assert all(isinstance(module, torch.nn.Linear) for module in captured.values())
+    assert all(name.endswith("_proj") for name in captured)
 
 
 @pytest.mark.parametrize("offloaded", [False, True])
