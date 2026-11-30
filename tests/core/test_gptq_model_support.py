@@ -178,6 +178,8 @@ class _Tokenizer:
     def __init__(self):
         self.calls = []
         self.received = []
+        self.pad_token = None
+        self.eos_token = "<eos>"
 
     def __call__(self, text, **kwargs):
         self.calls.append(kwargs)
@@ -192,6 +194,10 @@ class _Dataset:
         self.rows = [{"messages": [{"role": "user", "content": "hi"}]}]
 
     def shuffle(self, seed):
+        return self
+
+    def filter(self, fn):
+        self.rows = [row for row in self.rows if fn(row)]
         return self
 
     def map(self, fn, **kwargs):
@@ -216,6 +222,33 @@ def test_calibration_padding_mode_is_honoured(monkeypatch, mode, expected):
     assert tokenizer.calls[0]["add_special_tokens"] is False
 
 
+def test_calibration_max_length_falls_back_to_eos_pad(monkeypatch):
+    import datasets
+
+    from qlean.data.calibration import build_calibration_dataset
+
+    tokenizer = _Tokenizer()
+    processor = SimpleNamespace(tokenizer=tokenizer, apply_chat_template=lambda m, tokenize: "rendered")
+    monkeypatch.setattr(datasets, "load_dataset", lambda *a, **k: _Dataset())
+    args = DatasetArguments(dataset_name="local", calibration_padding="max_length", max_sequence_length=512)
+    build_calibration_dataset(args, processor)
+    assert tokenizer.pad_token == tokenizer.eos_token
+
+
+def test_calibration_max_length_without_pad_or_eos_raises(monkeypatch):
+    import datasets
+
+    from qlean.data.calibration import build_calibration_dataset
+
+    tokenizer = _Tokenizer()
+    tokenizer.eos_token = None
+    processor = SimpleNamespace(tokenizer=tokenizer, apply_chat_template=lambda m, tokenize: "rendered")
+    monkeypatch.setattr(datasets, "load_dataset", lambda *a, **k: _Dataset())
+    args = DatasetArguments(dataset_name="local", calibration_padding="max_length", max_sequence_length=512)
+    with pytest.raises(ValueError, match="pad token or EOS token"):
+        build_calibration_dataset(args, processor)
+
+
 class _TextDataset:
     """Dataset carrying a custom text column and no messages column."""
 
@@ -225,6 +258,10 @@ class _TextDataset:
         self.rows = [{"content": "custom text"}]
 
     def shuffle(self, seed):
+        return self
+
+    def filter(self, fn):
+        self.rows = [row for row in self.rows if fn(row)]
         return self
 
     def map(self, fn, **kwargs):

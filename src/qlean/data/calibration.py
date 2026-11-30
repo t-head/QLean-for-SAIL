@@ -72,6 +72,21 @@ def build_calibration_dataset(dataset_args: DatasetArguments, processor):
             "--text_column to match the dataset."
         )
 
+    # Blank rows tokenize to empty or all-pad sequences that carry no calibration
+    # signal; drop them as the example does.
+    dataset = dataset.filter(lambda row: bool((row[source_column] or "").strip()))
+
+    if (
+        dataset_args.calibration_padding == "max_length"
+        and getattr(tokenizer, "pad_token", None) is None
+    ):
+        eos_token = getattr(tokenizer, "eos_token", None)
+        if eos_token is None:
+            raise ValueError(
+                "Fixed-length calibration requires a tokenizer pad token or EOS token."
+            )
+        tokenizer.pad_token = eos_token
+
     def tokenize(sample):
         return tokenizer(
             sample[source_column],
