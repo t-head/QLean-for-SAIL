@@ -27,7 +27,7 @@ class ModelArguments:
     # offload_folder must stay writable through calibration and export.
     offload_folder: Optional[str] = None
     device_map: str = "auto_offload"
-    trust_remote_code: bool = True
+    trust_remote_code: bool = False
     cpu_offload_gb: float = 300.0
 
     verify: Optional[str] = None  # CLI --verify; overrides GeneralQuantEngineModifier.verify

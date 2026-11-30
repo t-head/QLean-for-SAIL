@@ -406,8 +406,8 @@ def main():
         help="CPU offload budget in GB (default: 300, or the model's registered default)",
     )
     gptq_group.add_argument(
-        "--trust_remote_code", action=argparse.BooleanOptionalAction, default=True,
-        help="Allow custom checkpoint code (default: enabled; --no-trust_remote_code to disable)",
+        "--trust_remote_code", action=argparse.BooleanOptionalAction, default=False,
+        help="Allow custom checkpoint code (default: disabled; --trust_remote_code to enable)",
     )
     gptq_group.add_argument(
         "--max_shard_size", type=str, default="10GB", metavar="SIZE",

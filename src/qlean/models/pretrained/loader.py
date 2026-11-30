@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 __all__ = ["load_gptq_model", "load_processor_or_tokenizer", "tokenizer_of"]
 
 
-def load_processor_or_tokenizer(model_path: str, trust_remote_code: bool = True):
+def load_processor_or_tokenizer(model_path: str, trust_remote_code: bool = False):
     """Prefer a processor (multimodal models), fall back to a plain tokenizer."""
     from transformers import AutoProcessor, AutoTokenizer
 
