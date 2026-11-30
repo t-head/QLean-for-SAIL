@@ -405,6 +405,24 @@ def _get_architecture(model_path: str) -> str | None:
     return None
 
 
+def _reject_gptq_recipe_without_gptq_output(modifiers, model_args, recipe) -> None:
+    """Reject a GPTQ recipe paired with a data-free output format.
+
+    Loading and calibration paths are chosen from output_format before the recipe
+    is parsed, so this combination would load without GPTQ semantics and build no
+    calibration data, then fail later inside the pipeline with a misleading error.
+    """
+    from qlean.core.gptq_workflow import is_gptq_output
+    from qlean.pipelines.registry import is_gptq_modifier
+
+    if any(is_gptq_modifier(m) for m in modifiers) and not is_gptq_output(model_args):
+        raise ValueError(
+            f"Recipe {recipe} contains a GPTQModifier but --output-format is "
+            f"{model_args.output_format!r}. Pass a GPTQ_* output format so the "
+            "model loads with GPTQ semantics and calibration data is built."
+        )
+
+
 def get_modifiers_from_recipe(
     name: str, model_args: ModelArguments
 ) -> Tuple[List["Modifier"], dict]:
@@ -429,6 +447,7 @@ def get_modifiers_from_recipe(
         
         _try_inject_verify(recipe_dict, model_args)
         modifiers = get_modifiers_from_dict(recipe_dict)
+        _reject_gptq_recipe_without_gptq_output(modifiers, model_args, recipe)
         meta = {
             "input_format": "user_specified",
             "output_format": "user_specified",
@@ -459,6 +478,7 @@ def get_modifiers_from_recipe(
             
             _try_inject_verify(recipe_dict, model_args)
             modifiers = get_modifiers_from_dict(recipe_dict)
+            _reject_gptq_recipe_without_gptq_output(modifiers, model_args, recipe)
             meta = {
                 "input_format": "user_specified",
                 "output_format": "user_specified",
