@@ -428,7 +428,8 @@ def main():
         help="Processes per node; >1 re-execs qlean under torchrun (default: 1)",
     )
     dist_group.add_argument(
-        "--nnodes", type=int, default=1, metavar="N", help="Node count (default: 1)",
+        "--nnodes", type=int, default=1, metavar="N",
+        help="Node count; only single-node runs are supported (default: 1)",
     )
     dist_group.add_argument(
         "--rdzv_endpoint", type=str, default=None, metavar="HOST:PORT",
@@ -517,6 +518,16 @@ def main():
     model_args, dataset_args, other_args = parse_to_dataclass(args)
 
     from qlean.cli.launcher import launch_torchrun, needs_launch
+    from qlean.core.gptq_workflow import is_gptq_output
+
+    # Multi-node launches are unvalidated: without a node rank or rendezvous the
+    # workers would either run independent conversions or wait for peers forever.
+    if other_args.nnodes != 1:
+        parser.error("--nnodes must be 1; multi-node launches are not supported")
+    # The data-free pipeline does not coordinate ranks, so concurrent workers
+    # would rewrite the same checkpoint shards, config and index.
+    if other_args.nproc_per_node > 1 and not is_gptq_output(model_args):
+        parser.error("Distributed launch options require a GPTQ output format")
 
     if needs_launch(other_args):
         raise SystemExit(launch_torchrun(other_args, sys.argv[1:]))
