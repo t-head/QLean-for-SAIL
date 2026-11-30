@@ -36,6 +36,10 @@ setup(
         "pydantic>=2.4,<3",
         # 0.13 is the data-free baseline; the optional "gptq" extra narrows this to
         # 0.18. The upper bound must stay above 0.18 or the extra cannot resolve.
+        # On a fresh environment pip resolves the newest allowed ct (0.18), whose
+        # torch>=2.10 requirement can upgrade or replace an older / vendor torch.
+        # To keep the existing torch, pre-install a ct below 0.18 (e.g. 0.13/0.14)
+        # or use ci/ppu-constraints.txt; pip then keeps the installed version.
         "compressed-tensors>=0.13,<0.19",
     ],
     extras_require={

@@ -36,6 +36,13 @@ pip install .
 The core install covers the data-free conversions and keeps the wide
 `torch` / `transformers` ranges above.
 
+On a fresh environment (no compressed-tensors installed) pip resolves the newest
+allowed version, 0.18, which requires `torch>=2.10` and may upgrade or replace an
+older / vendor PyTorch build. To keep the existing torch, install a compatible
+compressed-tensors first (e.g. `pip install "compressed-tensors==0.14.0"`), or use
+the core constraints: `pip install . -c ci/ppu-constraints.txt`. An environment
+that already has a satisfying compressed-tensors (e.g. 0.13/0.14) is left untouched.
+
 Calibration-based GPTQ (`--output-format GPTQ_*`) is an optional extra with
 narrower floors, because it needs the compressed-tensors offload/distributed
 subpackages and the transformers v5 weight-conversion APIs:
