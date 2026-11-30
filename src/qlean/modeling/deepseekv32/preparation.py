@@ -42,10 +42,13 @@ def prepare_deepseek_v32_checkpoint(checkpoint_dir: str | Path) -> None:
     inference_config.pop("dtype", None)
     # This rewrites a shared source checkpoint: a truncated config.json would
     # permanently corrupt it, so stage the new content and replace atomically.
-    tmp_path = config_path.parent / (config_path.name + ".tmp")
-    with tmp_path.open("w", encoding="utf-8") as config_file:
-        json.dump(root_config | inference_config, config_file)
-    os.replace(tmp_path, config_path)
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix=".qlean-config-", dir=config_path.parent) as staging:
+        tmp_path = Path(staging) / config_path.name
+        with tmp_path.open("w", encoding="utf-8") as config_file:
+            json.dump(root_config | inference_config, config_file)
+        os.replace(tmp_path, config_path)
 
 
 def restore_deepseek_v32_freqs_cis(model: torch.nn.Module) -> None:
