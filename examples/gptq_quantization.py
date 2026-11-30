@@ -168,7 +168,16 @@ def quantize_model(
         compressor.post_train(OtherArguments(num_calibration_rounds=num_calibration_rounds))
         # This example passes model=, so the compressor leaves auxiliary files to
         # the caller; save the tokenizer next to the weights.
-        tokenizer.save_pretrained(save_path)
+        from compressed_tensors.distributed import is_source_process
+        from qlean.modifiers.gptq.distributed import raise_for_distributed_errors
+
+        tokenizer_error = None
+        if is_source_process():
+            try:
+                tokenizer.save_pretrained(save_path)
+            except BaseException as error:
+                tokenizer_error = error
+        raise_for_distributed_errors(tokenizer_error, "tokenizer save")
 
 
 if __name__ == "__main__":
