@@ -242,3 +242,80 @@ jobs:
             ${{ vars.QLEAN_REPORT_RUNNER_ROOT }}/qlean-ppu-dual-${{ github.run_id }}-${{ github.run_attempt }}/tmp/**/*.log
             ${{ vars.QLEAN_REPORT_RUNNER_ROOT }}/qlean-ppu-dual-${{ github.run_id }}-${{ github.run_attempt }}/tmp/**/*-trace/*.json*
           if-no-files-found: error
+
+  gptq-ci:
+    name: gptq-ci
+    needs: human-review
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 150
+    env:
+      QLEAN_PPU_IMAGE: ${{ vars.QLEAN_PPU_IMAGE }}
+      QLEAN_PPU_NAMESPACE: ${{ vars.QLEAN_PPU_NAMESPACE }}
+      QLEAN_REPORT_RUNNER_ROOT: ${{ vars.QLEAN_REPORT_RUNNER_ROOT }}
+      QLEAN_PPU_JIT_APPROVED: ${{ vars.QLEAN_PPU_JIT_APPROVED }}
+      QLEAN_PR_TRUST_APPROVED: ${{ vars.QLEAN_PR_TRUST_APPROVED }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate cluster prerequisites
+        shell: bash
+        env:
+          QLEAN_PPU_PYTHON: ${{ vars.QLEAN_PPU_PYTHON }}
+          QLEAN_REPORT_ROOT: ${{ vars.QLEAN_REPORT_ROOT }}
+        run: |
+          set -euo pipefail
+          test -n "$QLEAN_PPU_IMAGE"
+          test -n "$QLEAN_PPU_NAMESPACE"
+          test -n "$QLEAN_PPU_PYTHON"
+          case "$QLEAN_PPU_PYTHON$QLEAN_REPORT_ROOT" in *','*|*$'\n'*|*$'\r'*) exit 1 ;; esac
+          test "$QLEAN_PPU_JIT_APPROVED" = approved
+          test "$QLEAN_PR_TRUST_APPROVED" = approved
+          case "$QLEAN_REPORT_ROOT" in /mnt/wl_nas/*|/nas_aisw/*) ;; *) exit 1 ;; esac
+          test -n "$QLEAN_REPORT_RUNNER_ROOT"
+          mkdir -p "$QLEAN_REPORT_RUNNER_ROOT"
+          test -d "$QLEAN_REPORT_RUNNER_ROOT"
+          test -w "$QLEAN_REPORT_RUNNER_ROOT"
+      - name: Run GPTQ suite on 810E
+        id: gptq
+        uses: t-head/ci-infra/cluster-run@main
+        with:
+          image: ${{ vars.QLEAN_PPU_IMAGE }}
+          namespace: ${{ vars.QLEAN_PPU_NAMESPACE }}
+          job_suffix: gptq
+          timeout_minutes: '60'
+          extra_env: "QLEAN_PPU_PYTHON=${{ vars.QLEAN_PPU_PYTHON }},QLEAN_REPORT_ROOT=${{ vars.QLEAN_REPORT_ROOT }},QLEAN_RUN_KEY=${{ github.run_id }}-${{ github.run_attempt }}"
+          nnodes: '0'
+          nproc_per_node: '1'
+          node_selector: 'board-type=ZW-810E'
+          source_dir: /workspace/source
+          cleanup_policy: always
+          dmesg_policy: never
+          command: |
+            set -euo pipefail
+            test -x "$QLEAN_PPU_PYTHON"
+            test -d "$QLEAN_REPORT_ROOT"
+            test -w "$QLEAN_REPORT_ROOT"
+            out="$QLEAN_REPORT_ROOT/qlean-gptq-$QLEAN_RUN_KEY"
+            trap 'rm -rf "$out/triton_cache" "$out/hf_cache" "$out/torch_cache" 2>/dev/null; chmod -R a+rX "$out" 2>/dev/null || true' EXIT
+            "$QLEAN_PPU_PYTHON" -B -m pip install --no-cache-dir --disable-pip-version-check -i https://download.t-head.cn/artifactory/api/pypi/pypi_index/simple -c /workspace/source/ci/gptq-constraints.txt transformers huggingface-hub safetensors pydantic compressed-tensors PyYAML pytest setuptools pyarrow accelerate datasets loguru
+            "$QLEAN_PPU_PYTHON" -I -B /workspace/source/tests/run_checks.py --suite gptq --constraints /workspace/source/ci/gptq-constraints.txt --output "$out"
+      - name: Require successful terminal state
+        if: always()
+        shell: bash
+        env:
+          GPTQ_STATUS: ${{ steps.gptq.outputs.job_status }}
+        run: |
+          test "$GPTQ_STATUS" = succeeded
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gptq-reports
+          path: |
+            ${{ vars.QLEAN_REPORT_RUNNER_ROOT }}/qlean-gptq-${{ github.run_id }}-${{ github.run_attempt }}/*.json
+            ${{ vars.QLEAN_REPORT_RUNNER_ROOT }}/qlean-gptq-${{ github.run_id }}-${{ github.run_attempt }}/*.xml
+            ${{ vars.QLEAN_REPORT_RUNNER_ROOT }}/qlean-gptq-${{ github.run_id }}-${{ github.run_attempt }}/*.log
+            ${{ vars.QLEAN_REPORT_RUNNER_ROOT }}/qlean-gptq-${{ github.run_id }}-${{ github.run_attempt }}/tmp/**/*.log
+          if-no-files-found: error
