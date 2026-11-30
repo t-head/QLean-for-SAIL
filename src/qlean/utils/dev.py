@@ -351,6 +351,10 @@ def get_rank_partition(split: str, num_samples: int) -> str:
 
     rank = dist.get_rank() if dist.is_initialized() else 0
     world_size = dist.get_world_size() if dist.is_initialized() else 1
+    if num_samples < world_size:
+        raise ValueError(
+            f"num_samples must be at least world size ({world_size}), got {num_samples}"
+        )
     start = math.floor(num_samples * rank / world_size)
     end = math.floor(num_samples * (rank + 1) / world_size)
     return f"{split}[{start}:{end}]"
