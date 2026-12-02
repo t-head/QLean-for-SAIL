@@ -13,6 +13,7 @@ import torch
 from qlean.utils.bound_check import (
     HALF_MAX_GAP,
     compute_bound_check,
+    compute_nvfp4_bound_check,
     dequantize_int8_per_channel,
     dequantize_fp8_per_channel,
     dequantize_mxfp4,
@@ -21,10 +22,11 @@ from qlean.utils.bound_check import (
 from qlean.modifiers_engine._runtime.plan import (
     op_output_names, op_scheme, op_input_view,
 )
+from qlean.utils.nvfp4_quant import NVFP4_GROUP_SIZE, nvfp4_weight_dequant
 
 logger = logging.getLogger(__name__)
 
-# Block schemes lack aligned bounds; acext_int4 is checked in its own branch below.
+# Block schemes lack aligned bounds; acext_int4 and NVFP4 are checked in their own branches below.
 SCHEME_TABLE = {
     "W8A8": ("int8", dequantize_int8_per_channel),
     "FP8_DYNAMIC": ("fp8", dequantize_fp8_per_channel),
@@ -123,10 +125,17 @@ def close_writer() -> None:
         _cur_writer = None
 
 
-def _produced_pair(op: tuple, produced: list):
-    base, scale_name = op_output_names(op)[:2]
+def _produced_outputs(op: tuple, produced: list) -> dict:
     out = dict(produced)
-    return out[base], out[scale_name]
+    names = op_output_names(op)
+    missing = [n for n in names if n not in out]
+    if missing:
+        raise ValueError(f"produced tensors lack declared outputs: {missing}")
+    return {n: out[n] for n in names}
+
+
+def _produced_pair(op: tuple, produced: list):
+    return tuple(_produced_outputs(op, produced).values())[:2]
 
 
 def _bound_check_chunked(w_ref, qw, qs, quant_mode: str, dequant_fn) -> dict:
@@ -150,6 +159,39 @@ def _bound_check_chunked(w_ref, qw, qs, quant_mode: str, dequant_fn) -> dict:
         part = compute_bound_check(
             ref, recon, half_max_gap, quant_mode=quant_mode,
             group_size=MXFP4_GROUP_SIZE, skip_tail_stats=True,
+        )
+        violations += part["violations"]
+        nonfinite += part["nonfinite"]
+        boundary += part["boundary"]
+        max_over_ratio = max(max_over_ratio, part["max_over_ratio"])
+        del ref, recon
+
+    return {
+        "violations": violations,
+        "nonfinite": nonfinite,
+        "boundary": boundary,
+        "max_over_ratio": max_over_ratio,
+    }
+
+
+def _bound_check_nvfp4_chunked(w_ref, packed, local_scale, global_scale,
+                               group_size: int = NVFP4_GROUP_SIZE) -> dict:
+    rows, cols = w_ref.shape
+    step = max(1, VERIFY_CHUNK_ELEMS // max(1, cols))
+
+    violations = 0
+    nonfinite = 0
+    boundary = 0
+    max_over_ratio = -1.0
+    for start in range(0, rows, step):
+        end = min(start + step, rows)
+        ref = w_ref[start:end].float()
+        local = local_scale[start:end]
+        recon = nvfp4_weight_dequant(packed[start:end], local, global_scale,
+                                    group_size=group_size).float()
+        part = compute_nvfp4_bound_check(
+            ref, recon, local, global_scale, group_size=group_size,
+            skip_tail_stats=True,
         )
         violations += part["violations"]
         nonfinite += part["nonfinite"]
@@ -268,6 +310,64 @@ def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir) -> None:
              "int4", numel, violations, result["boundary"],
              result["max_over_ratio"], detail=detail)
         return
+    if scheme == "NVFP4":
+        result = None
+        status = ""
+        detail = ""
+        numel = -1
+        try:
+            w_ref = op_input_view(op, weight)
+            numel = w_ref.numel()
+            if w_ref.dim() not in (2, 3):
+                status = f"skipped_{w_ref.dim()}d"
+            else:
+                packed, local, global_scale = _produced_outputs(op, produced).values()
+                if w_ref.dim() == 2:
+                    result = _bound_check_nvfp4_chunked(w_ref, packed, local, global_scale)
+                else:
+                    # Fused experts: each slice has its own global divisor.
+                    parts = [_bound_check_nvfp4_chunked(
+                        w_ref[e], packed[e], local[e], global_scale[e])
+                        for e in range(w_ref.shape[0])]
+                    result = {
+                        "violations": sum(p["violations"] for p in parts),
+                        "nonfinite": sum(p["nonfinite"] for p in parts),
+                        "boundary": sum(p["boundary"] for p in parts),
+                        "max_over_ratio": max(p["max_over_ratio"] for p in parts),
+                    }
+        except Exception as exc:
+            if isinstance(exc, _OOM_ERRORS) and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            ctx.bump("verify_errors")
+            status = f"error_{type(exc).__name__}"
+            detail = str(exc).replace("\n", " ").replace("\r", " ")[:200]
+            _log_once(
+                ("error", file_name, "NVFP4", type(exc).__name__),
+                f"[verify] NVFP4 check failed ({type(exc).__name__}); "
+                f"shard={file_name}, first: {name} -> {out_name}: {detail}",
+                logging.ERROR,
+            )
+        if result is None:
+            emit(status, "nvfp4", numel, detail=detail)
+            return
+        violations = result["violations"]
+        nonfinite = result["nonfinite"]
+        if nonfinite > 0:
+            detail = f"nonfinite={nonfinite}"
+        if violations > 0:
+            _log_once(
+                ("violation", file_name, "NVFP4"),
+                f"[verify] NVFP4 bound violations (logged once per shard); "
+                f"{_device_label()}. First case {name} -> {out_name}: "
+                f"violations={violations}, nonfinite={nonfinite}, "
+                f"max_over_ratio={result['max_over_ratio']:.4f}",
+                logging.ERROR,
+            )
+        emit("violation" if violations > 0 else "ok",
+             "nvfp4", numel, violations, result["boundary"],
+             result["max_over_ratio"], detail=detail)
+        return
+
     entry = SCHEME_TABLE.get(scheme)
     if entry is None:
         _log_once(("scheme", scheme),

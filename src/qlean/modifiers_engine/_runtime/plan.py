@@ -245,6 +245,8 @@ def op_output_names(op: tuple) -> list:
         return [op[1]]
     if kind == "cast":
         return [op[1]]
+    if op_scheme(op) == "NVFP4":
+        return [f"{op[1]}_packed", _quant_scale_name(op), f"{op[1]}_global_scale"]
     return [op[1], _quant_scale_name(op)]
 
 
@@ -354,7 +356,6 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
 
     if kind == "quant":
         _, out_base, scheme = op[:3]
-        scale_name = _quant_scale_name(op)
         if weight.element_size() not in (2, 4):
             raise ValueError(
                 f"quant requires a 2- or 4-byte source (bf16/fp16/fp32), got {weight.dtype}"
@@ -364,8 +365,14 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
                 f"quant received {weight.dim()}D (shape={list(weight.shape)}); "
                 f"passing unchanged to weight_quant"
             )
-        qw, qs = weight_quant(op_input_view(op, weight), scheme)
-        return [(out_base, qw), (scale_name, qs)]
+        outs = weight_quant(op_input_view(op, weight), scheme)
+        names = op_output_names(op)
+        if len(outs) != len(names):
+            raise ValueError(
+                f"quant scheme {scheme!r} produced {len(outs)} tensors; "
+                f"expected {len(names)} ({names})"
+            )
+        return list(zip(names, outs))
 
     if kind == "quant_int4_groupwise":
         names = _int4_groupwise_output_names(op)
@@ -399,9 +406,15 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
                 )
             int8_w, scale = _int4_channel_weight_quant_for_cfg(cur, cfg)
             qw, qs = _pack_int4_acext(int8_w), scale
-        else:
-            qw, qs = weight_quant(cur, scheme)
-        return [(out_base, qw), (_quant_scale_name(op), qs)]
+            return [(out_base, qw), (_quant_scale_name(op), qs)]
+        outs = weight_quant(cur, scheme)
+        names = op_output_names(op)
+        if len(outs) != len(names):
+            raise ValueError(
+                f"expert_quant scheme {scheme!r} produced {len(outs)} tensors; "
+                f"expected {len(names)} ({names})"
+            )
+        return list(zip(names, outs))
 
     raise ValueError(f"Unknown op type '{kind}'; registered: {sorted(OP_TYPES)}")
 

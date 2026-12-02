@@ -18,6 +18,7 @@ import triton
 import triton.language as tl
 from compressed_tensors.utils import getattr_chain
 from qlean.utils.downcast_to_mxfp import downcast_to_mxfp
+from qlean.utils.nvfp4_quant import nvfp4_weight_quant
 
 import logging
 
@@ -191,7 +192,7 @@ def int8_block_weight_quant(weight: torch.Tensor) -> tuple[torch.Tensor, torch.T
     return y, s
 
 def weight_quant_2D(tensor: torch.Tensor, scheme_name: str):
-    """Quantize a 2D tensor by scheme name and return weights and scales."""
+    """Quantize a 2D tensor by scheme name."""
     if scheme_name == "W8A8":
         quant_weight, scale_inv = int8_channel_weight_quant(tensor)
     elif scheme_name == "W8A8_BLOCK":
@@ -202,6 +203,8 @@ def weight_quant_2D(tensor: torch.Tensor, scheme_name: str):
         quant_weight, scale_inv = fp8_block_weight_quant(tensor)
     elif scheme_name == "MXFP4":
         quant_weight, scale_inv = downcast_to_mxfp(tensor, torch.uint8, axis=1)
+    elif scheme_name == "NVFP4":
+        return nvfp4_weight_quant(tensor)
     else:
         raise ValueError(f"Unsupported quantization scheme: {scheme_name}")
 
@@ -213,16 +216,8 @@ def weight_quant(tensor: torch.Tensor, scheme_name: str):
     if tensor.dim() == 2:
         return weight_quant_2D(tensor, scheme_name)
     elif tensor.dim() == 3:
-        slice_w = []
-        slice_s = []
-        for idx in range(tensor.shape[0]):
-            weight = tensor[idx]
-            w, s = weight_quant_2D(weight, scheme_name)
-            slice_w.append(w)
-            slice_s.append(s)
-        stack_w = torch.stack(slice_w, dim=0)
-        stack_s = torch.stack(slice_s, dim=0)
-        return stack_w,stack_s
+        outs = [weight_quant_2D(tensor[idx], scheme_name) for idx in range(tensor.shape[0])]
+        return tuple(torch.stack(parts) for parts in zip(*outs))
     else:
         raise ValueError(f"Unsupported tensor dimension: {tensor.dim()}")
 
@@ -250,7 +245,7 @@ def validate_scheme(scheme: QuantizationScheme) -> tuple[str, QuantizationScheme
     # activation quantization must be dynamic
     input_dynamic = getattr_chain(scheme, "input_activations.dynamic", True)
     output_dynamic = getattr_chain(scheme, "output_activations.dynamic", True)
-    if input_dynamic is not True or output_dynamic is not True:
+    if input_dynamic not in (True, "local") or output_dynamic is not True:
         raise ValueError("Model Free PTQ cannot calibrate activations. ")
 
     # override with static observers
@@ -278,6 +273,8 @@ def validate_scheme(scheme: QuantizationScheme) -> tuple[str, QuantizationScheme
         scheme.format = "float-quantized"
     elif scheme_name == "MXFP4":
         scheme.format = "mxfp4-pack-quantized"
+    elif scheme_name == "NVFP4":
+        scheme.format = "nvfp4-pack-quantized"
 
     return scheme_name, scheme
 

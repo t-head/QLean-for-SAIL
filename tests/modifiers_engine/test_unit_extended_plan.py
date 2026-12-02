@@ -156,6 +156,89 @@ def test_passthrough_rejects_incomplete_contract(fault):
                    src_name=None if fault == "src_name" else "x.weight")
 
 
+def test_nvfp4_quant_emits_three_tensor_layout():
+    import torch
+    from qlean.modifiers_engine._runtime.plan import execute_op, op_output_names
+
+    weight = torch.arange(64 * 64, dtype=torch.float32).reshape(64, 64) - 2048.0
+    op = ("quant", "x.weight", "NVFP4")
+    produced = execute_op(op, weight, {})
+    assert [key for key, _ in produced] == op_output_names(op) == [
+        "x.weight_packed", "x.weight_scale", "x.weight_global_scale"]
+    packed, local, global_scale = [value for _, value in produced]
+    assert (packed.dtype, tuple(packed.shape)) == (torch.uint8, (64, 32))
+    assert (local.dtype, tuple(local.shape)) == (torch.float8_e4m3fn, (64, 4))
+    assert global_scale.dtype == torch.float32 and global_scale.numel() == 1
+    torch.testing.assert_close(global_scale, torch.tensor([2688.0 / 2048.0]), rtol=0, atol=0)
+
+
+def test_nvfp4_3d_fused_quant_matches_per_expert_2d():
+    import torch
+    from qlean.modifiers.utils import weight_quant
+    from qlean.utils.nvfp4_quant import nvfp4_weight_quant
+
+    torch.manual_seed(0)
+    weight = torch.randn(3, 8, 64, dtype=torch.float32) * 3
+    packed, local, global_scale = weight_quant(weight, "NVFP4")
+    assert packed.shape == (3, 8, 32) and local.shape == (3, 8, 4)
+    assert global_scale.shape == (3, 1)
+    for e in range(3):
+        p, s, g = nvfp4_weight_quant(weight[e])
+        torch.testing.assert_close(packed[e], p, rtol=0, atol=0)
+        torch.testing.assert_close(local[e], s, rtol=0, atol=0)
+        torch.testing.assert_close(global_scale[e], g, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("overrides, match", [
+    ({"scale_naming": "dot"}, "scale_naming=underscore"),
+    ({"sglang_wa": True}, "sglang_wa is not supported with NVFP4"),
+])
+def test_nvfp4_region_rejects_incompatible_settings(overrides, match):
+    from qlean.modifiers_engine.generalQuantEngine.base import GeneralQuantEngineModifier
+
+    modifier = GeneralQuantEngineModifier(
+        regions=[{"name": "weights", "match": "x.weight", "dst": "NVFP4"},
+                 {"name": "fallback", "match": "*"}],
+        primary_scheme="NVFP4", **overrides)
+    with pytest.raises(ValueError, match=match):
+        modifier.on_initialize(None)
+
+
+def test_nvfp4_accepts_3d_fused_and_rejects_misaligned():
+    from qlean.modifiers_engine._runtime.region_router import compile_region_to_ops
+
+    region = {"name": "experts", "dst": "NVFP4"}
+    # 3D fused experts quantize per expert and keep the fused key.
+    assert compile_region_to_ops("m.experts.w1", [4, 64, 64], region, {}) == [
+        ("quant", "m.experts.w1", "NVFP4", None)]
+    with pytest.raises(ValueError, match="2D weights or 3D fused experts"):
+        compile_region_to_ops("m.experts.w1", [2, 4, 64, 64], region, {})
+    # 2D with a K that is not a multiple of 16 fails too.
+    with pytest.raises(ValueError, match="divisible by 16"):
+        compile_region_to_ops("m.proj.weight", [64, 72], region, {})
+    assert compile_region_to_ops("m.proj.weight", [64, 128], region, {}) == [
+        ("quant", "m.proj.weight", "NVFP4", None)]
+
+
+@pytest.mark.parametrize("src, packed_cols, aligned", [
+    ("mxfp4", 8, True),   # logical K = 16
+    ("nvfp4", 8, True),
+    ("int4", 2, True),    # logical K = 16
+    ("mxfp4", 4, False),  # logical K = 8
+    ("int4", 1, False),
+])
+def test_nvfp4_alignment_uses_logical_k_for_packed_sources(src, packed_cols, aligned):
+    from qlean.modifiers_engine._runtime.region_router import compile_region_to_ops
+
+    region = {"name": "packed", "match": "*.weight_packed", "src": src, "dst": "NVFP4"}
+    if aligned:
+        assert compile_region_to_ops("x.weight_packed", [128, packed_cols], region, {}) == [
+            ("quant", "x.weight", "NVFP4", None)]
+    else:
+        with pytest.raises(ValueError, match="divisible by 16"):
+            compile_region_to_ops("x.weight_packed", [128, packed_cols], region, {})
+
+
 @pytest.mark.parametrize("kind", ["copy", "cast", "quant", "expert_quant",
                                  "quant_pack_acext", "quant_int4_groupwise", "passthrough_quant"])
 def test_all_op_types_emit_predicted_keys(kind):

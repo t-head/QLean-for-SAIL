@@ -13,7 +13,8 @@ import pytest
 pytestmark = pytest.mark.integration
 
 SRC_KINDS = ("bf16", "fp8_block", "nvfp4", "int4", "mxfp4", "mxfp8")
-DST_KINDS = ("bf16", "W8A8", "FP8_DYNAMIC", "FP8_BLOCK", "MXFP4", "acext_int4", "passthrough")
+DST_KINDS = ("bf16", "W8A8", "FP8_DYNAMIC", "FP8_BLOCK", "MXFP4", "NVFP4",
+             "acext_int4", "passthrough")
 
 # The block/MX dequantizers and the MXFP4 encoder are Triton kernels; they need a device.
 _DEVICE_SRCS = frozenset({"fp8_block", "mxfp4", "mxfp8"})
@@ -28,6 +29,7 @@ _COMPRESSED = {
     "FP8_DYNAMIC": ("float-quantized", 8, "float", "channel"),
     "FP8_BLOCK": ("float-quantized", 8, "float", "block"),
     "MXFP4": ("mxfp4-pack-quantized", 4, "float", "group"),
+    "NVFP4": ("nvfp4-pack-quantized", 4, "float", "tensor_group"),
 }
 
 
@@ -158,6 +160,20 @@ def test_supported_dequant_quant_matrix(checkpoint_factory, build_conversion, re
             assert "quantization_config" not in section
         assert torch.equal(_bytes(tensors["x.weight"]),
                            _bytes(source.reference.to(torch.bfloat16)))
+        return
+
+    if dst == "NVFP4":
+        assert set(tensors) == copies | {
+            "x.weight_packed", "x.weight_scale", "x.weight_global_scale"}
+        packed, local, global_scale = (
+            tensors["x.weight_packed"], tensors["x.weight_scale"],
+            tensors["x.weight_global_scale"])
+        assert (packed.dtype, tuple(packed.shape)) == (torch.uint8, (rows, cols // 2))
+        assert (local.dtype, tuple(local.shape)) == (
+            torch.float8_e4m3fn, (rows, cols // 16))
+        assert global_scale.dtype == torch.float32 and global_scale.numel() == 1
+        _assert_compressed(config, dst)
+        _assert_bound_check(case, dst, "ok")
         return
 
     dtype, shape, scale_dtype, scale_shape = _layout(dst, rows, cols)

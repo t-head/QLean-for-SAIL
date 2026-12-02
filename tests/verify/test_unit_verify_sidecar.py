@@ -191,6 +191,25 @@ def test_unsupported_checks_are_skipped_not_passed(verify_case, scheme, batched,
     assert case.ctx.stats == {"verify_rows": 1}
 
 
+def test_nvfp4_quant_is_bound_checked(verify_case):
+    import torch
+    from qlean.utils.nvfp4_quant import nvfp4_weight_quant
+
+    case = verify_case
+    case.weight = torch.arange(2 * 32, dtype=torch.float32).reshape(2, 32) - 16
+    packed, local, global_scale = nvfp4_weight_quant(case.weight)
+    case.produced = [("x.weight_packed", packed), ("x.weight_scale", local),
+                     ("x.weight_global_scale", global_scale)]
+
+    _emit(case, ("quant", "x.weight", "NVFP4"))
+
+    row, = _rows(case)
+    assert row["scheme"] == "NVFP4" and row["quant_mode"] == "nvfp4"
+    assert row["status"] == "ok"
+    assert int(row["numel"]) == 64
+    assert int(row["violations"]) == 0
+
+
 @pytest.mark.parametrize("carrier", ["quant_pack_acext", "expert_quant"])
 @pytest.mark.parametrize("saved_scale, status", [(1.0, "ok"), (2.0, "skipped_int4_nonabsmax")])
 def test_int4_carriers_distinguish_absmax_from_other_scales(

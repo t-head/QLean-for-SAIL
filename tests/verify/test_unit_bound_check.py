@@ -156,6 +156,59 @@ def test_chunked_nonfinite_counts_preserve_finite_worst_ratio(monkeypatch, inval
     assert result == {"violations": 3, "nonfinite": 2, "boundary": 0, "max_over_ratio": 2.0}
 
 
+def test_nvfp4_bound_allows_clipping_and_catches_wrong_codes():
+    import torch
+    from qlean.utils.bound_check import compute_nvfp4_bound_check
+    from qlean.utils.nvfp4_quant import nvfp4_weight_dequant
+
+    # One group with local 1.0 / global 1.0: eff = 1.0, so the grid is E2M1.
+    ref = torch.tensor([[0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                         -0.5, -1.0, -2.0, -3.0, -4.0, -6.0, 8.0, 0.0]])
+    packed = torch.tensor([[0x00, 0x32, 0x54, 0x76, 0xA9, 0xDC, 0xFE, 0x07]],
+                          dtype=torch.uint8)
+    local = torch.full((1, 1), 1.0, dtype=torch.float8_e4m3fn)
+    global_scale = torch.tensor([1.0], dtype=torch.float32)
+
+    recon = nvfp4_weight_dequant(packed, local, global_scale)
+    assert recon[0, 14].item() == 6.0   # 8.0 clips to the 6*eff peak
+    result = compute_nvfp4_bound_check(ref, recon, local, global_scale)
+    assert result["violations"] == 0
+    # error 2.0 against bound 1 + (8 - 6) = 3.0.
+    assert result["max_over_ratio"] == pytest.approx(2.0 / 3.0)
+
+    # Same reference, but the last group's code is 4 instead of 6: error 4 > bound 3.
+    wrong = packed.clone()
+    wrong[0, 7] = 0x04
+    result = compute_nvfp4_bound_check(ref, nvfp4_weight_dequant(wrong, local, global_scale),
+                                       local, global_scale)
+    assert result["violations"] == 1
+
+
+def test_nvfp4_zero_group_bound_is_the_0125_step():
+    import torch
+    from qlean.utils.bound_check import compute_nvfp4_bound_check
+
+    ref = torch.zeros((1, 16), dtype=torch.float32)
+    recon = torch.zeros((1, 16), dtype=torch.float32)
+    local = torch.full((1, 1), 0.125, dtype=torch.float8_e4m3fn)
+    result, bound = compute_nvfp4_bound_check(
+        ref, recon, local, torch.tensor([1.0]), return_bound=True)
+    torch.testing.assert_close(bound, torch.full((1, 16), 0.125), rtol=0, atol=0)
+    assert result["violations"] == 0
+    assert result["max_over_ratio"] == 0.0
+
+
+@pytest.mark.parametrize("global_scale", [0.0, float("nan")], ids=["zero", "nan"])
+def test_nvfp4_bound_rejects_invalid_global_scale(global_scale):
+    import torch
+    from qlean.utils.bound_check import compute_nvfp4_bound_check
+
+    ref = torch.zeros((1, 16), dtype=torch.float32)
+    local = torch.full((1, 1), 1.0, dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="global scale"):
+        compute_nvfp4_bound_check(ref, ref, local, torch.tensor([global_scale]))
+
+
 def test_unknown_bound_mode_fails(tensor_factory):
     from qlean.utils.bound_check import compute_bound_check
 
