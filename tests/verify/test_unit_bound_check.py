@@ -198,7 +198,8 @@ def test_nvfp4_zero_group_bound_is_the_0125_step():
     assert result["max_over_ratio"] == 0.0
 
 
-@pytest.mark.parametrize("global_scale", [0.0, float("nan")], ids=["zero", "nan"])
+@pytest.mark.parametrize("global_scale", [0.0, -1.0, float("nan")],
+                         ids=["zero", "negative", "nan"])
 def test_nvfp4_bound_rejects_invalid_global_scale(global_scale):
     import torch
     from qlean.utils.bound_check import compute_nvfp4_bound_check
@@ -207,6 +208,38 @@ def test_nvfp4_bound_rejects_invalid_global_scale(global_scale):
     local = torch.full((1, 1), 1.0, dtype=torch.float8_e4m3fn)
     with pytest.raises(ValueError, match="global scale"):
         compute_nvfp4_bound_check(ref, ref, local, torch.tensor([global_scale]))
+
+
+def test_nvfp4_bound_rejects_zero_local_scale_on_nonempty_group():
+    import torch
+    from qlean.utils.bound_check import compute_nvfp4_bound_check
+    from qlean.utils.nvfp4_quant import nvfp4_weight_dequant
+
+    # A zero scale reconstructs zeros, so error == bound == |ref| and the ratio
+    # check passes at 1.0; the zero scale must be rejected directly.
+    ref = torch.tensor([[1.0, -2.0, 3.0] + [0.5] * 13])
+    packed = torch.zeros((1, 8), dtype=torch.uint8)
+    local = torch.zeros((1, 1), dtype=torch.float8_e4m3fn)
+    global_scale = torch.tensor([1.0])
+    result = compute_nvfp4_bound_check(
+        ref, nvfp4_weight_dequant(packed, local, global_scale), local, global_scale)
+    assert result["violations"] == 1
+
+
+def test_nvfp4_bound_accepts_encoder_scales_on_random_weight():
+    import torch
+    from qlean.utils.bound_check import compute_nvfp4_bound_check
+    from qlean.utils.nvfp4_quant import nvfp4_weight_dequant, nvfp4_weight_quant
+
+    # Groups far below the tensor amax round to the 0.125 floor; all must pass.
+    torch.manual_seed(0)
+    ref = torch.randn(64, 256) * 1e-3
+    ref[0, :16] = 1e2
+    packed, local, global_scale = nvfp4_weight_quant(ref)
+    result = compute_nvfp4_bound_check(
+        ref, nvfp4_weight_dequant(packed, local, global_scale), local, global_scale)
+    assert result["violations"] == 0
+    assert result["max_over_ratio"] <= 1.0
 
 
 def test_unknown_bound_mode_fails(tensor_factory):

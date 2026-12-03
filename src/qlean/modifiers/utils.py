@@ -221,10 +221,11 @@ def weight_quant(tensor: torch.Tensor, scheme_name: str):
     else:
         raise ValueError(f"Unsupported tensor dimension: {tensor.dim()}")
 
-def validate_scheme(scheme: QuantizationScheme) -> tuple[str, QuantizationScheme]:
+def validate_scheme(scheme: QuantizationScheme, *, engine: bool = False) -> tuple[str, QuantizationScheme]:
     """Validate a preset or scheme for data-free PTQ and return its name and normalized scheme.
 
-    A supplied scheme object is modified in place.
+    A supplied scheme object is modified in place. Legacy modifiers unpack two
+    tensors from ``weight_quant``, so NVFP4 is only accepted for the engine path.
     """
     # treat strings as preset schemes
     if isinstance(scheme, str):
@@ -235,6 +236,11 @@ def validate_scheme(scheme: QuantizationScheme) -> tuple[str, QuantizationScheme
             scheme = preset_name_to_scheme(scheme, [])
     else:
         scheme_name = "config_group_0"
+
+    if scheme_name == "NVFP4" and not engine:
+        raise ValueError(
+            "NVFP4 is only supported through GeneralQuantEngineModifier recipes"
+        )
 
     # weight quantization must be provided
     if scheme.weights is None:

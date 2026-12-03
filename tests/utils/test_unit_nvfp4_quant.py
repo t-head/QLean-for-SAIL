@@ -72,6 +72,31 @@ def test_zero_tensor_and_zero_group_conventions():
     torch.testing.assert_close(recon[0, 16], torch.tensor(6.0), rtol=1e-6, atol=0)
 
 
+def test_encoder_amax_is_chunked_and_matches_full_reduction(monkeypatch):
+    import torch
+    from qlean.utils import nvfp4_quant
+
+    # Two chunks with the maximum in the second one: a per-chunk amax would miss it.
+    monkeypatch.setattr(nvfp4_quant, "_CHUNK_ELEMS", 16 * 4)
+    weight = torch.full((8, 16), 0.25)
+    weight[6, 3] = 6.0
+    packed, local, global_scale = nvfp4_quant.nvfp4_weight_quant(weight)
+    torch.testing.assert_close(global_scale, torch.tensor([448.0]), rtol=1e-6, atol=0)
+    assert (local.float() != 448.0).sum() == 7
+    assert local.float()[6, 0] == 448.0
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")], ids=["nan", "inf"])
+def test_encoder_rejects_non_finite_weights(value):
+    import torch
+    from qlean.utils.nvfp4_quant import nvfp4_weight_quant
+
+    weight = torch.ones(2, 32)
+    weight[1, 5] = value
+    with pytest.raises(ValueError, match="finite"):
+        nvfp4_weight_quant(weight)
+
+
 def test_dequant_accepts_uint8_stored_fp8_bytes():
     import torch
     from qlean.utils.nvfp4_quant import nvfp4_weight_dequant, nvfp4_weight_quant

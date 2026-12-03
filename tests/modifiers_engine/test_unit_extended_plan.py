@@ -239,6 +239,33 @@ def test_nvfp4_alignment_uses_logical_k_for_packed_sources(src, packed_cols, ali
             compile_region_to_ops("x.weight_packed", [128, packed_cols], region, {})
 
 
+def test_nvfp4_unpack_transpose_uses_executor_shape():
+    from qlean.modifiers_engine._runtime.plan import op_output_names
+    from qlean.modifiers_engine._runtime.region_router import compile_region_to_ops
+
+    # Planning sees the stored MXFP4 shape [2, 128, 64]; the executor re-plans on
+    # the dequantized [2, 128, 128], where hidden matches N and the transpose must
+    # be applied. Applying the packed factor again on the decoded shape would say
+    # False and silently export an untransposed layout.
+    region = {"name": "experts", "match": "x.down_proj", "src": "mxfp4",
+              "dst": "NVFP4", "expert_mode": "unpack"}
+    cfg = {"hidden_size": 128}
+    planned = compile_region_to_ops("x.down_proj", [2, 128, 64], region, cfg)
+    executed = compile_region_to_ops("x.down_proj", [2, 128, 128], region, cfg)
+    experts = [op for op in executed if op[0] == "expert_quant"]
+    assert len(experts) == 2 and all(op[4] is True for op in experts)
+    # Planning only derives output keys, which do not depend on the transpose.
+    assert [op_output_names(op) for op in planned] == [op_output_names(op) for op in executed]
+
+    # hidden 100 matches neither the stored K (64) nor the decoded K (128), so
+    # both phases agree and the K%16 gate sees the decoded K=128.
+    cfg = {"hidden_size": 100}
+    for shape in ([2, 100, 64], [2, 100, 128]):
+        ops = compile_region_to_ops("x.down_proj", shape, region, cfg)
+        experts = [op for op in ops if op[0] == "expert_quant"]
+        assert len(experts) == 2 and all(op[4] is False for op in experts)
+
+
 @pytest.mark.parametrize("kind", ["copy", "cast", "quant", "expert_quant",
                                  "quant_pack_acext", "quant_int4_groupwise", "passthrough_quant"])
 def test_all_op_types_emit_predicted_keys(kind):

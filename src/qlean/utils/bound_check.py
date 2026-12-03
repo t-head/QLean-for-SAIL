@@ -456,13 +456,33 @@ def compute_nvfp4_bound_check(w_ref: torch.Tensor, w_recon: torch.Tensor,
     ``eff = local_scale / global_scale`` is the per-group step; a correctly
     rounded code is within one ``eff`` of the reference (the 4-to-6 gap has
     half-gap 1.0), and values above the ``6 * eff`` peak add the clipping excess.
+    The bound trusts the stored scales, so a zero scale on a non-empty group
+    (which would reconstruct zeros and pass the ratio at exactly 1.0) is reported
+    as a violation.
     """
+    if w_ref.shape != w_recon.shape:
+        raise ValueError(
+            f"NVFP4 reference shape {list(w_ref.shape)} does not match "
+            f"reconstruction {list(w_recon.shape)}"
+        )
     eff = nvfp4_effective_scale(local_scale, global_scale, group_size)
     if eff.shape[-1] != w_ref.shape[-1]:
         raise ValueError(
             f"NVFP4 local scale covers {eff.shape[-1]} columns, reference has "
             f"{w_ref.shape[-1]}"
         )
-    bound = eff + torch.relu(w_ref.abs() - NVFP4_MAX * eff)
-    error = (w_ref.float() - w_recon.float()).abs()
-    return _score_bound(error, bound, skip_tail_stats, return_bound)
+    ref = w_ref.float()
+    groups = ref.shape[-1] // group_size
+    group_amax = ref.reshape(*ref.shape[:-1], groups, group_size).abs().amax(dim=-1)
+    # Byte zero is FP8 zero, so a uint8 scale needs no float8 view here.
+    stored = local_scale.to(torch.float32).reshape(group_amax.shape)
+    zero_scale = (group_amax > 0) & (stored == 0)
+
+    bound = eff + torch.relu(ref.abs() - NVFP4_MAX * eff)
+    error = (ref - w_recon.float()).abs()
+    if return_bound:
+        result, bound_out = _score_bound(error, bound, skip_tail_stats, True)
+    else:
+        result = _score_bound(error, bound, skip_tail_stats, False)
+    result["violations"] += int(zero_scale.sum().item())
+    return (result, bound_out) if return_bound else result

@@ -350,6 +350,8 @@ def _resolve_transpose(name: str, shape: list, region: dict, cfg: dict) -> bool:
             "check recipe hidden_size or config.json "
             "text_config.hidden_size / hidden_size"
         )
+    # The executor re-plans on the dequantized shape and is the phase that applies
+    # the transpose, so compare against the shape as given (stored at planning time).
     if param_name(name) == "gate_up_proj":
         return hidden == shape[1]
     return hidden == shape[-1]

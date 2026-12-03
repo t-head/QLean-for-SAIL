@@ -290,7 +290,7 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             )
 
         if self.config_writer == "compressed_tensors":
-            scheme_name, scheme = validate_scheme(self.primary_scheme)
+            scheme_name, scheme = validate_scheme(self.primary_scheme, engine=True)
             save_path = os.path.dirname(config_file)
             update_config(save_path, save_path, scheme_name, scheme, bf16_unq)
         elif self.config_writer == "mixed_precision_w4":

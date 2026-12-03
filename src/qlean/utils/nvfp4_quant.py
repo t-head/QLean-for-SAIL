@@ -56,8 +56,8 @@ def nvfp4_effective_scale(local_scale: torch.Tensor, global_scale: torch.Tensor,
                           group_size: int = NVFP4_GROUP_SIZE) -> torch.Tensor:
     """Return the FP32 per-element step ``local_scale / global_scale``.
 
-    Accepts FP8 or raw uint8 local scales; rejects a non-scalar, zero or
-    non-finite global scale.
+    Accepts FP8 or raw uint8 local scales; rejects a non-scalar or non-positive
+    global scale.
     """
     if local_scale.dtype == torch.uint8:
         local_scale = local_scale.contiguous().view(torch.float8_e4m3fn)
@@ -67,9 +67,9 @@ def nvfp4_effective_scale(local_scale: torch.Tensor, global_scale: torch.Tensor,
             f"NVFP4 global scale must be a scalar, got shape={list(global_scale.shape)}"
         )
     divisor_value = float(divisor.item())
-    if not math.isfinite(divisor_value) or divisor_value == 0.0:
+    if not math.isfinite(divisor_value) or divisor_value <= 0.0:
         raise ValueError(
-            f"NVFP4 global scale must be finite and nonzero, got {divisor_value}"
+            f"NVFP4 global scale must be finite and positive, got {divisor_value}"
         )
     return local_scale.to(torch.float32).repeat_interleave(group_size, dim=-1) / divisor_value
 
@@ -96,8 +96,17 @@ def nvfp4_weight_quant(
     local = torch.empty(rows, groups, dtype=torch.float32, device=device)
     packed = torch.empty(rows, cols // 2, dtype=torch.uint8, device=device)
 
+    step = max(1, _CHUNK_ELEMS // max(1, cols))
     # Native-dtype amax is exact for bf16/fp16 and avoids a full fp32 copy.
-    amax = float(weight.detach().abs().amax().item()) if weight.numel() else 0.0
+    chunk_max = torch.zeros((), dtype=weight.dtype, device=device)
+    for start in range(0, rows, step):
+        chunk_amax = weight[start:start + step].abs().amax()
+        if not bool(torch.isfinite(chunk_amax)):
+            raise ValueError(
+                f"NVFP4 quantization requires finite weights, got amax={float(chunk_amax)}"
+            )
+        chunk_max = torch.maximum(chunk_max, chunk_amax)
+    amax = float(chunk_max.item())
     if amax == 0.0:
         local.fill_(NVFP4_ZERO_SCALE)
         packed.zero_()
@@ -108,7 +117,6 @@ def nvfp4_weight_quant(
         (1,), NVFP4_FP8_MAX * NVFP4_MAX / amax, dtype=torch.float32, device=device
     )
 
-    step = max(1, _CHUNK_ELEMS // max(1, cols))
     for start in range(0, rows, step):
         end = min(start + step, rows)
         chunk = weight[start:end].float()

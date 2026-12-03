@@ -640,7 +640,7 @@ def test_expert_unpack_to_nvfp4_checkpoint(checkpoint_factory, build_conversion,
         {"lm_head.weight": copies["lm_head.weight"]}])
     recipe = _engine_recipe(recipe_factory, [
         {"name": "experts", "match": "x.gate_up_proj", "dst": "NVFP4", "expert_mode": "unpack"},
-    ], primary_scheme="NVFP4", scale_naming="underscore")
+    ], primary_scheme="NVFP4", scale_naming="underscore", verify="bound")
     conversion = build_conversion(case, custom_recipe=recipe)
 
     byte_row = torch.tensor([0xF1, 0x63], dtype=torch.uint8).repeat(16)
@@ -661,6 +661,9 @@ def test_expert_unpack_to_nvfp4_checkpoint(checkpoint_factory, build_conversion,
     _assert_compressed_config(config, "NVFP4")
     assert config["text_config"]["quantization_config"] == config["quantization_config"]
     assert config["expert_dtype"] == config["text_config"]["expert_dtype"] == "fp4"
+    report = json.loads((case.output / "qlean_verify" / "verify_run_info.json").read_text())
+    assert report["error_rows"] == 0 and report["violation_shards"] == 0
+    assert report["by_scheme_status"] == {"NVFP4|ok": 2}
 
 
 @pytest.mark.cpu
