@@ -265,6 +265,15 @@ def test_nvfp4_unpack_transpose_uses_executor_shape():
         experts = [op for op in ops if op[0] == "expert_quant"]
         assert len(experts) == 2 and all(op[4] is False for op in experts)
 
+    # Stored K (64) equals hidden but the decoded K (128) does not: planning must
+    # not reject on the stored-shape transpose dimension N=100.
+    cfg = {"hidden_size": 64}
+    planned = compile_region_to_ops("x.down_proj", [2, 100, 64], region, cfg)
+    executed = compile_region_to_ops("x.down_proj", [2, 100, 128], region, cfg)
+    assert [op_output_names(op) for op in planned] == [op_output_names(op) for op in executed]
+    experts = [op for op in executed if op[0] == "expert_quant"]
+    assert len(experts) == 2 and all(op[4] is False for op in experts)
+
 
 @pytest.mark.parametrize("kind", ["copy", "cast", "quant", "expert_quant",
                                  "quant_pack_acext", "quant_int4_groupwise", "passthrough_quant"])

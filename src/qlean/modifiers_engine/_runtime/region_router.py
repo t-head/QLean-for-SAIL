@@ -416,9 +416,11 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
     if expert_mode == "unpack":
         transpose = _resolve_transpose(name, shape, region, cfg)
         if dst == "NVFP4":
-            # Slicing and the optional transpose decide the actual K.
+            # Gate on the decoded shape: a stored packed K can equal hidden and make
+            # the stored-shape transpose pick the wrong dimension here.
             logical = _logical_shape(shape, region)
-            k = logical[2] if not transpose else logical[1]
+            k_transpose = _resolve_transpose(name, logical, region, cfg)
+            k = logical[2] if not k_transpose else logical[1]
             if k % 16:
                 raise ValueError(
                     f"region {region.get('name')!r}: dst=NVFP4 requires K divisible "
