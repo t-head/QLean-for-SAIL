@@ -133,6 +133,7 @@ def quantize_weight(
     hessian[dead, dead] = 1
     weight[:, dead] = 0
 
+    used_rtn_fallback = False
     try:
         damp = percdamp * torch.mean(torch.diag(hessian))
         diagonal = torch.arange(hessian.shape[0], device=hessian.device)
@@ -147,6 +148,7 @@ def quantize_weight(
             "dampening_frac, collect more calibration tokens, or shuffle the "
             "calibration dataset."
         )
+        used_rtn_fallback = True
         hinv = torch.eye(num_columns, dtype=hessian.dtype, device=hessian.device)
 
     for start in range(0, num_columns, blocksize):
@@ -203,7 +205,7 @@ def quantize_weight(
     if actorder == ActivationOrdering.GROUP:
         q_param_dict["weight_g_idx"] = g_idx[inverse_permutation]
 
-    return losses.sum().item(), q_param_dict
+    return losses.sum().item(), q_param_dict, used_rtn_fallback
 
 
 def _fake_quantize_column(

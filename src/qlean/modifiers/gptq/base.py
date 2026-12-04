@@ -112,6 +112,7 @@ class GPTQModifier(Modifier, QuantizationCalibrationMixin):
     _skipped_modules: Dict[str, str] = PrivateAttr(default_factory=dict)
     _diagnostics: Optional[CalibrationDiagnostics] = PrivateAttr(default=None)
     _compressed_modules: Set[str] = PrivateAttr(default_factory=set)
+    _rtn_fallback_module_names: List[str] = PrivateAttr(default_factory=list)
     _processed_modules: Set[str] = PrivateAttr(default_factory=set)
     _active_modules: List[torch.nn.Module] = PrivateAttr(default_factory=list)
     _active_module_set: Set[torch.nn.Module] = PrivateAttr(default_factory=set)
@@ -424,6 +425,7 @@ class GPTQModifier(Modifier, QuantizationCalibrationMixin):
         self._hessians = {}
         self._num_samples = {}
         self._compressed_modules.clear()
+        self._rtn_fallback_module_names.clear()
         self._processed_modules.clear()
         self._active_modules.clear()
         self._active_module_set.clear()
@@ -602,6 +604,33 @@ class GPTQModifier(Modifier, QuantizationCalibrationMixin):
 
         logger.info("GPTQModifier calibration complete")
 
+    def _log_rtn_fallback_summary(self):
+        """Emit one end-of-run warning if any modules fell back to round-to-nearest
+        because Hessian inversion failed (parity with llmcompressor). Per-module
+        warnings are easy to miss, and a run where every module fell back would
+        otherwise look like a successful GPTQ run. Each rank reports the modules it
+        compressed.
+        """
+        num_fallback = len(self._rtn_fallback_module_names)
+        if num_fallback == 0:
+            return
+        total = len(self._compressed_modules)
+        shown = ", ".join(self._rtn_fallback_module_names[:10])
+        if num_fallback > 10:
+            shown += f", and {num_fallback - 10} more (full list at DEBUG level)"
+            logger.debug(
+                "Modules quantized with round-to-nearest due to hessian "
+                "inversion failure: " + ", ".join(self._rtn_fallback_module_names)
+            )
+        logger.warning(
+            f"Hessian inversion failed for {num_fallback}/{total} modules "
+            f"({num_fallback / total:.1%}). These modules were quantized with "
+            "round-to-nearest instead of GPTQ (the quantization scheme is "
+            "unchanged). Consider increasing dampening_frac, increasing the number "
+            "of calibration samples, or shuffling the calibration dataset. "
+            f"Affected modules: {shown}"
+        )
+
     def on_finalize(self, state: State, **kwargs):
         """
         Finalize the modifier: clean up resources.
@@ -610,6 +639,8 @@ class GPTQModifier(Modifier, QuantizationCalibrationMixin):
 
         if not self.ended_:
             self.on_end(state)
+
+        self._log_rtn_fallback_summary()
 
         finalization_error = None
         if self._num_samples:
@@ -665,6 +696,7 @@ class GPTQModifier(Modifier, QuantizationCalibrationMixin):
             self._nonfinite_reported.clear()
             self._skipped_modules.clear()
             self._compressed_modules.clear()
+            self._rtn_fallback_module_names.clear()
             self._processed_modules.clear()
             self._active_modules.clear()
             self._active_module_set.clear()
@@ -917,7 +949,7 @@ class GPTQModifier(Modifier, QuantizationCalibrationMixin):
                     )
                 module.weight_observer(module.weight)
 
-                loss, q_param_dict = quantize_weight(
+                loss, q_param_dict, used_rtn_fallback = quantize_weight(
                     module=module,
                     quant_args=quant_args,
                     hessian=hessian,
@@ -926,6 +958,8 @@ class GPTQModifier(Modifier, QuantizationCalibrationMixin):
                     copy_hessian=False,
                 )
                 self._compressed_modules.add(name)
+                if used_rtn_fallback:
+                    self._rtn_fallback_module_names.append(name)
                 logger.info(
                     f"[rank {rank}] Quantization loss for {name}: {loss:.6f}"
                 )
