@@ -60,10 +60,12 @@ setup(
         # Calibration-based GPTQ. Narrower floors than the core install: it needs
         # the compressed-tensors offload/distributed subpackages (0.18+, which in
         # turn requires torch>=2.10) and transformers v5 weight-conversion APIs.
+        # transformers 5.16 is the floor because GLM-5.3-Flash resolves to
+        # Glm5NextForConditionalGeneration, which 5.15 does not export.
         "gptq": [
             "compressed-tensors>=0.18,<0.19",
             "torch>=2.10,<2.14",
-            "transformers>=5.15,<6",
+            "transformers>=5.16,<6",
             "accelerate>=1.1.0,<2",
             "loguru>=0.7,<1",
             "datasets>=2.0,<5",

@@ -48,7 +48,7 @@ narrower floors, because it needs the compressed-tensors offload/distributed
 subpackages and the transformers v5 weight-conversion APIs:
 
 ```bash
-pip install ".[gptq]"   # compressed-tensors>=0.18 (torch>=2.10), transformers>=5.15
+pip install ".[gptq]"   # compressed-tensors>=0.18 (torch>=2.10), transformers>=5.16
 ```
 
 Without the extra, `qlean` still imports and the data-free conversions still run;

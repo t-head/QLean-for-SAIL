@@ -1,12 +1,14 @@
 # GPTQ environment: `pip install -e ".[gptq]" -c ci/gptq-constraints.txt`.
-# Shares the PPU image pins with ci/ppu-constraints.txt (torch / triton /
-# transformers / numpy / ...) so the gptq CI job runs on the same PPU image as
-# the data-free ppu job. The deliberate divergences are:
+# Shares the PPU image pins with ci/ppu-constraints.txt (torch / triton / numpy /
+# ...) so the gptq CI job runs on the same PPU image as the data-free ppu job.
+# The deliberate divergences are:
 #   * compressed-tensors 0.18 (GPTQ needs the offload/distributed subpackages,
 #     0.18+; the data-free ppu env stays on 0.13).
+#   * transformers 5.16.1 (GLM-5.3-Flash resolves to
+#     Glm5NextForConditionalGeneration, which 5.15.1 does not export).
 #   * pyarrow 24.0.0 (the image ships pyarrow 26, which requires numpy>=2 and
 #     breaks calibration data loading against the numpy 1.26 pin).
-# tokenizers is intentionally not pinned: it resolves from transformers 5.15.1
+# tokenizers is intentionally not pinned: it resolves from transformers 5.16.1
 # so it stays compatible with the image's transformers build.
 #
 # transformers / pyarrow / compressed-tensors are pinned because a PPU image can
@@ -20,7 +22,7 @@
 torch==2.13.0+v0.1.0.ppu2.2.0
 triton==3.7.0+v0.1.0.ppu2.2.0
 numpy==1.26.0
-transformers==5.15.1
+transformers==5.16.1
 huggingface-hub==1.33.0
 safetensors==0.8.0
 pydantic==2.14.1

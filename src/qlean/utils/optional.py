@@ -6,7 +6,8 @@
 """Availability checks for the optional GPTQ feature.
 
 GPTQ needs compressed-tensors>=0.18 (the ``offload`` and ``distributed``
-subpackages) and transformers>=5.15 (``conversion_mapping``). The data-free path
+subpackages) and transformers>=5.16 (``conversion_mapping``, plus
+``Glm5NextForConditionalGeneration`` for GLM-5.3-Flash). The data-free path
 must stay importable without them, so availability is probed by capability rather
 than by parsing version strings, and the probe only runs when GPTQ is reached.
 
@@ -28,14 +29,14 @@ __all__ = [
 GPTQ_INSTALL_HINT = (
     "GPTQ quantization is an optional feature. Install it with "
     "`pip install 'qlean[gptq]'`, which requires compressed-tensors>=0.18 "
-    "(and therefore torch>=2.10) plus transformers>=5.15. "
+    "(and therefore torch>=2.10) plus transformers>=5.16. "
     "The data-free conversions work without it."
 )
 
 # Probed in order; the first failure is reported to the user.
 _REQUIRED_CAPABILITIES = (
     ("compressed-tensors>=0.18", "compressed_tensors.offload"),
-    ("transformers>=5.15", "transformers.conversion_mapping"),
+    ("transformers>=5.16", "transformers.conversion_mapping"),
 )
 
 
