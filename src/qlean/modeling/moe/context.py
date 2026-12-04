@@ -2,6 +2,7 @@
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
+# Upstream llm-compressor (the vLLM Project) is Apache-2.0 licensed; see NOTICE.
 # Global MoE calibration context ported from llmcompressor/modeling/moe/context.py.
 
 from __future__ import annotations

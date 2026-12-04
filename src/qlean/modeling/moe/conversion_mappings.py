@@ -2,6 +2,7 @@
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
+# Upstream llm-compressor (the vLLM Project) is Apache-2.0 licensed; see NOTICE.
 # Ported from llmcompressor/modeling/moe/conversion_mappings.py.
 
 from __future__ import annotations

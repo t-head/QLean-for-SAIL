@@ -2,6 +2,7 @@
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
+# Upstream llm-compressor (the vLLM Project) is Apache-2.0 licensed; see NOTICE.
 # Ported from: llmcompressor/modifiers/quantization/quantization/mixin.py
 
 from typing import Any, Dict, List, Optional, Set, Union

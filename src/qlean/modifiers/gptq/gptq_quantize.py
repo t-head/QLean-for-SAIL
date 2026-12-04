@@ -2,6 +2,7 @@
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
+# Upstream llm-compressor (the vLLM Project) is Apache-2.0 licensed; see NOTICE.
 # Ported from: llmcompressor/modifiers/gptq/gptq_quantize.py
 # Hessian accumulation is rewritten as the mathematically equivalent
 # addmm_(inp, inp.t(), beta=1, alpha=2) form (upstream uses sqrt(2)*inp + matmul),

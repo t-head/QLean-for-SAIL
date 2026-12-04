@@ -2,6 +2,7 @@
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
+# Upstream llm-compressor (the vLLM Project) is Apache-2.0 licensed; see NOTICE.
 # GraniteMoE linearized experts ported from llmcompressor/modeling/moe/granitemoe.py.
 
 from __future__ import annotations

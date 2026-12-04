@@ -2,6 +2,7 @@
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
+# Upstream llm-compressor (the vLLM Project) is Apache-2.0 licensed; see NOTICE.
 # Ported from: llmcompressor/utils/dev.py (skip_weights_initialize,
 #   skip_weights_download, patch_transformers_logger_level, get_main_device,
 #   get_high_precision, dispatch_for_generation, load_context)

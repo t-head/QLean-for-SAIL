@@ -2,7 +2,11 @@
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
+# Upstream llm-compressor (the vLLM Project) is Apache-2.0 licensed; see NOTICE.
 # Ported from: llmcompressor/modifiers/gptq/base.py
+# Modified by T-Head (Shanghai) Semiconductor Co., Ltd.: imports and helpers
+# rewired to qlean modules, INT4 channel expert targets filtered to nn.Linear,
+# and distributed error handling adapted to qlean.
 
 from __future__ import annotations
 
