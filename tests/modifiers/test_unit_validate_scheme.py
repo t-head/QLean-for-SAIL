@@ -7,7 +7,7 @@
 
 import pytest
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.cpu]
 
 
 def test_nvfp4_is_rejected_for_legacy_modifiers():
