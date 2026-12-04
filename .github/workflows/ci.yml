@@ -299,9 +299,19 @@ jobs:
             test -d "$QLEAN_REPORT_ROOT"
             test -w "$QLEAN_REPORT_ROOT"
             out="$QLEAN_REPORT_ROOT/qlean-gptq-$QLEAN_RUN_KEY"
-            trap 'rm -rf "$out/triton_cache" "$out/hf_cache" "$out/torch_cache" 2>/dev/null; chmod -R a+rX "$out" 2>/dev/null || true' EXIT
+            scratch_base="$(mktemp -d /tmp/qlean-gptq-XXXXXX)"
+            scratch="$scratch_base/run"
+            cleanup() {
+              mkdir -p "$out"
+              if [ -d "$scratch" ]; then
+                (cd "$scratch" && tar cf - --exclude='*triton_cache' --exclude='*hf_cache' --exclude='*torch_cache' .) | (cd "$out" && tar xf -)
+              fi
+              rm -rf "$scratch_base"
+              chmod -R a+rX "$out" 2>/dev/null || true
+            }
+            trap cleanup EXIT
             "$QLEAN_PPU_PYTHON" -B -m pip install --no-cache-dir --disable-pip-version-check -i https://download.t-head.cn/artifactory/api/pypi/pypi_index/simple -c /workspace/source/ci/gptq-constraints.txt transformers huggingface-hub safetensors pydantic compressed-tensors PyYAML pytest setuptools pyarrow accelerate datasets loguru
-            "$QLEAN_PPU_PYTHON" -I -B /workspace/source/tests/run_checks.py --suite gptq --constraints /workspace/source/ci/gptq-constraints.txt --output "$out"
+            "$QLEAN_PPU_PYTHON" -I -B /workspace/source/tests/run_checks.py --suite gptq --constraints /workspace/source/ci/gptq-constraints.txt --output "$scratch"
       - name: Require successful terminal state
         if: always()
         shell: bash
