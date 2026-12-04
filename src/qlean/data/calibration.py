@@ -3,9 +3,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the GPTQ calibration dataset exactly as the reference torchrun scripts do.
+"""Build the GPTQ calibration dataset.
 
-Order matters and is kept identical to the scripts: partition the split per rank
+Order matters: partition the split per rank
 first, then shuffle, then render chat templates, then tokenize. Tokenization
 truncates to ``max_sequence_length`` and pads according to ``calibration_padding``
 ("none" keeps ragged lengths, which the default batch size of 1 makes safe).

@@ -7,8 +7,7 @@
 
 Both tables are keyed by substrings of the model name/path, so supporting a new
 model means adding one entry here rather than editing the loader. Quirks run
-before ``from_pretrained``, matching what the reference torchrun scripts do at
-import time.
+before ``from_pretrained``, applied at import time.
 """
 
 from __future__ import annotations
@@ -94,7 +93,7 @@ def register_model_profile(
     only, with a barrier afterwards, for models whose checkpoint must be adjusted
     in place first. ``tokenizer_quirk(processor)`` runs on the loaded
     processor/tokenizer. ``defaults`` supplies values for CLI options the user did
-    not pass explicitly, so one command reproduces the reference torchrun script.
+    not pass explicitly, so one command reproduces the validated quantization settings.
     """
     _MODEL_PROFILES.append((
         tuple(p.lower() for p in patterns),
@@ -123,7 +122,7 @@ def resolve_model_defaults(model_name: str | None, model_path: str | None) -> di
 
 @register_model_quirk("qwen3.5", "qwen3_5")
 def _qwen3_5_transformers_compat() -> None:
-    """Workarounds the Qwen3.5 reference script applies before loading.
+    """Workarounds applied before loading Qwen3.5.
 
     transformers' fx probe rejects the Qwen3.5 graph, and the slow GPT-2 tokenizer
     module lost ``bytes_to_unicode`` in v5 while Qwen3.5 still imports it from there.
@@ -142,26 +141,26 @@ def _qwen3_5_transformers_compat() -> None:
 
 register_model_class("qwen3.5", "qwen3_5", cls="transformers.Qwen3_5MoeForConditionalGeneration")
 # Qwen3.8 dense/multimodal checkpoints load through the Qwen3_5 conditional-generation
-# class, matching the reference torchrun script for Qwen3.8-27B.
+# class.
 register_model_class("qwen3.8", "qwen3_8", cls="transformers.Qwen3_5ForConditionalGeneration")
 register_model_class("glm5.3", "glm-5.3", "glm5_next", cls="transformers.Glm5NextForConditionalGeneration")
 # DeepSeek-V3.2 loads through qlean's own port of the DeepSeek inference model, not
-# through transformers, matching the reference torchrun script.
+# through transformers.
 register_model_class(
     "deepseek-v3.2", "deepseek_v32", "deepseekv32",
     cls="qlean.modeling.deepseekv32.model.DeepseekV32ForCausalLM",
 )
 
-# The 397B reference script offloads up to 500GB to CPU.
+# Qwen3.5-397B offloads up to 500GB to CPU.
 register_model_profile("qwen3.5-397b", cpu_offload_gb=500.0)
-# GLM-5.3-Flash reference script: 500GB CPU offload, two calibration rounds, and
+# GLM-5.3-Flash: 500GB CPU offload, two calibration rounds, and
 # eight export workers for the grouped INT8 checkpoint.
 register_model_profile(
     "glm5.3", "glm-5.3", "glm5_next",
     cpu_offload_gb=500.0, num_calibration_rounds=2, gptq_export_workers=8,
 )
 
-# From the reference torchrun script: generic HF Jinja fallback, since DeepSeek-V3.2 ships no chat_template.
+# Generic HF Jinja fallback, since DeepSeek-V3.2 ships no chat_template.
 _DEEPSEEK_CHAT_TEMPLATE = (
     "{% for message in messages %}\n"
     "{% if message['role'] == 'user' %}\n"

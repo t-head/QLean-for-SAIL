@@ -5,7 +5,7 @@
 
 """Shared GPTQ model loading for the torchrun-script and qlean-CLI entry points.
 
-Mirrors the reference scripts: apply model quirks, resolve the loading class from
+Loading steps: apply model quirks, resolve the loading class from
 the model identity, load inside ``load_context`` with disk offloading, then load a
 processor/tokenizer for calibration. Both entry points call this same function so
 their loading behaviour cannot drift apart.

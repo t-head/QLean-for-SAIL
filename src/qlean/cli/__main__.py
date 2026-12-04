@@ -235,7 +235,7 @@ def _print_model_recipe(model_name: str):
         print("which may not be fully optimized for this model.\n")
 
 # Options whose argparse default is None so a model profile can supply the value
-# the reference torchrun script uses. An explicit user value always wins.
+# the validated default. An explicit user value always wins.
 _MODEL_OPTION_DEFAULTS = {
     "cpu_offload_gb": 300.0,
     "gptq_export_workers": 2,
@@ -248,7 +248,7 @@ def _apply_model_defaults(args):
     """Fill options the user did not pass, before the dataclasses validate them.
 
     Must run before ``parse_to_dataclass``: these flags default to None so a model
-    profile can supply the reference script's value, and the dataclass validators
+    profile can supply the validated default, and the dataclass validators
     reject None (e.g. num_calibration_rounds must be a positive integer).
     """
     from qlean.models.pretrained.model_registry import resolve_model_defaults

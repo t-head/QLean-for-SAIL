@@ -25,7 +25,7 @@ class DatasetArguments:
     num_calibration_samples: int = 256
     max_sequence_length: int = 2048
     # "none" keeps ragged lengths (batch size 1); "max_length" pads every sample to
-    # max_sequence_length, which the DeepSeek-V3.2 reference script requires.
+    # max_sequence_length, which DeepSeek-V3.2 requires.
     calibration_padding: str = "none"
     seed: int = 42
     messages_column: str = "messages"
