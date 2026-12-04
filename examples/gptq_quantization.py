@@ -89,9 +89,9 @@ def quantize_model(
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
 
-        # Partition the split per rank before shuffling, as the reference torchrun
-        # scripts and qlean's own calibration builder do; otherwise every rank
-        # calibrates on the same samples and repeats the work world_size times.
+        # Partition the split per rank before shuffling, as qlean's own calibration
+        # builder does; otherwise every rank calibrates on the same samples and
+        # repeats the work world_size times.
         # Requires the process group initialized above.
         load_kwargs = {"split": get_rank_partition(dataset_split, num_calibration_samples)}
         if dataset_config:
@@ -110,10 +110,9 @@ def quantize_model(
             )
         raw = raw.filter(lambda row: bool(row["text"].strip()))
         dataset = raw.shuffle(seed=42)
-        # Ragged lengths with batch size 1, matching the reference torchrun scripts
-        # and qlean's own calibration builder. Fixed-length padding emits an int64
-        # attention_mask that this checkpoint's SDPA path rejects, while GLM-5.2
-        # quantizes fine with it.
+        # Ragged lengths with batch size 1, matching qlean's own calibration builder.
+        # Fixed-length padding emits an int64 attention_mask that this checkpoint's
+        # SDPA path rejects, while GLM-5.2 quantizes fine with it.
         dataset = dataset.map(
             lambda batch: tokenizer(
                 batch["text"], padding=False, truncation=True,
