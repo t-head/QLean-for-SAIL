@@ -1,8 +1,3 @@
-# Qwen3.8-27B GPTQ recipe.
-# Mirrors the reference torchrun script qwen38_27b_mxfp4.py: MXFP4 weights, static
-# activation ordering, and the linear-attention / MTP / vision projections kept BF16.
-# Loading uses Qwen3_5ForConditionalGeneration, selected from the model name by
-# qlean/models/pretrained/model_registry.py.
 quant_stage:
   quant_modifiers:
     GPTQModifier:

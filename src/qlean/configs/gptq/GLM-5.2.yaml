@@ -1,6 +1,3 @@
-# GLM-5.2 GPTQ recipe.
-# ignore matches the reference torchrun script for this model: the first three
-# decoder layers, attention, the indexer projection and the MoE gate stay BF16.
 quant_stage:
   quant_modifiers:
     GPTQModifier:

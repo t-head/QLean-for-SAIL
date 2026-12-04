@@ -1,7 +1,3 @@
-# Qwen3.5-397B-A17B GPTQ recipe.
-# ignore matches the reference torchrun script for this model. Loading uses
-# Qwen3_5MoeForConditionalGeneration plus the Qwen3.5 quirks in
-# qlean/models/pretrained/model_registry.py, selected from the model name.
 quant_stage:
   quant_modifiers:
     GPTQModifier:

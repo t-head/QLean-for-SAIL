@@ -1,7 +1,3 @@
-# Default GPTQ quantization recipe.
-# ignore mirrors the data-free default's protected regions (configs/day0/_arch/default.yaml),
-# translated from engine globs to compressed-tensors `re:` patterns, plus the MoE/MTP
-# protections the GPTQ reference scripts use. Model-specific recipes override this file.
 quant_stage:
   quant_modifiers:
     GPTQModifier:
