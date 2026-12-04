@@ -31,8 +31,8 @@ def param_name(name: str) -> str:
 
 
 SRC_KINDS = ("bf16", "fp8_block", "nvfp4", "int4", "mxfp4", "mxfp8")
-DST_KINDS = ("bf16", "W8A8", "MXFP4", "FP8_DYNAMIC", "FP8_BLOCK", "acext_int4",
-             "passthrough")
+DST_KINDS = ("bf16", "W8A8", "MXFP4", "NVFP4", "FP8_DYNAMIC",
+             "FP8_BLOCK", "acext_int4", "passthrough")
 PASSTHROUGH_SRCS = ("bf16", "fp8_block", "mxfp4", "mxfp8")
 WHEN_KINDS = ("always", "has_source_scale", "no_source_scale")
 EXPERT_MODES = ("none", "unpack")
@@ -350,9 +350,24 @@ def _resolve_transpose(name: str, shape: list, region: dict, cfg: dict) -> bool:
             "check recipe hidden_size or config.json "
             "text_config.hidden_size / hidden_size"
         )
+    # The executor re-plans on the dequantized shape and is the phase that applies
+    # the transpose, so compare against the shape as given (stored at planning time).
     if param_name(name) == "gate_up_proj":
         return hidden == shape[1]
     return hidden == shape[-1]
+
+
+# Packed sources store fewer columns (int4: 8 codes per i32, mxfp4/nvfp4: 2 per
+# byte). Planning sees stored shapes; execution re-plans on the dequantized shape,
+# where the extra factor is harmless because the logical K is already aligned.
+_PACKED_COL_FACTOR = {"int4": 8, "mxfp4": 2, "nvfp4": 2}
+
+
+def _logical_shape(shape: list, region: dict) -> list:
+    factor = _PACKED_COL_FACTOR.get(effective_src(region), 1)
+    if factor == 1 or not shape:
+        return shape
+    return [*shape[:-1], shape[-1] * factor]
 
 
 def _scale_spec(out_base: str, cfg: dict):
@@ -400,6 +415,17 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
 
     if expert_mode == "unpack":
         transpose = _resolve_transpose(name, shape, region, cfg)
+        if dst == "NVFP4":
+            # Gate on the decoded shape: a stored packed K can equal hidden and make
+            # the stored-shape transpose pick the wrong dimension here.
+            logical = _logical_shape(shape, region)
+            k_transpose = _resolve_transpose(name, logical, region, cfg)
+            k = logical[2] if not k_transpose else logical[1]
+            if k % 16:
+                raise ValueError(
+                    f"region {region.get('name')!r}: dst=NVFP4 requires K divisible "
+                    f"by 16 after unpack/transpose, got K={k} for {name}"
+                )
         split_gate_up = region.get("split_gate_up", False)
         pn = param_name(name)
         mname = module_name(name)
@@ -416,6 +442,18 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
                             transpose, dst, _scale_spec(out_base, cfg)))
         return ops
 
+    if dst == "NVFP4":
+        if len(shape) not in (2, 3):
+            raise ValueError(
+                f"region {region.get('name')!r}: dst=NVFP4 requires 2D weights or "
+                f"3D fused experts, but {name} is {len(shape)}D (shape={list(shape)})"
+            )
+        k_logical = _logical_shape(shape, region)[-1]
+        if k_logical % 16:
+            raise ValueError(
+                f"region {region.get('name')!r}: dst=NVFP4 requires K divisible by 16, "
+                f"got K={k_logical} for {name}"
+            )
     out_base = output_weight_name(name)
     if dst == "acext_int4":
         return [("quant_pack_acext", out_base, _scale_spec(out_base, cfg))]

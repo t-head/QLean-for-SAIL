@@ -17,6 +17,8 @@ import math
 import torch
 import torch.nn.functional as F
 
+from qlean.utils.nvfp4_quant import NVFP4_GROUP_SIZE, NVFP4_MAX, nvfp4_effective_scale
+
 # float32 arithmetic noise threshold (worst case ≈ 1.00003)
 FP_NOISE_THRESHOLD = 1.0 + 1e-4  # float32 noise tolerance (0.01%)
 
@@ -316,56 +318,13 @@ def compute_group_scale_from_ref(w_ref: torch.Tensor, group_size: int = 32) -> t
     return scale
 
 
-def compute_bound_check(w_ref: torch.Tensor, w_recon: torch.Tensor,
-                        half_max_gap: float, quant_mode: str = 'int8',
-                        group_size: int = 32, return_bound: bool = False,
-                        skip_tail_stats: bool = False) -> dict:
+def _score_bound(error: torch.Tensor, bound: torch.Tensor,
+                 skip_tail_stats: bool = False, return_bound: bool = False):
+    """Compare an error tensor against a broadcast bound.
+
+    Non-finite elements are reported in ``nonfinite`` and also counted as
+    violations; NaN makes a plain ``>`` False and would silently pass.
     """
-    Run the quantization-error bound check.
-
-    Args:
-        w_ref: original weights (float32)
-        w_recon: dequantized weights (float32)
-        half_max_gap: max half-gap of the format
-        quant_mode: 'int8', 'fp8', 'mxfp4', 'int4' (int4 covers the absmax path only)
-        group_size: MXFP4 group size (default 32)
-        return_bound: whether to also return the bound tensor
-        skip_tail_stats: keep violations / boundary / max_over_ratio and skip the three
-            stats that need a global quantile or max and cannot be merged from chunks.
-            Callers chunking along dim 0 (inline verify) must enable it.
-
-    Returns:
-        dict with violations, nonfinite, boundary, max_over_ratio. Non-finite
-        elements are reported in `nonfinite` and also included in `violations`.
-    """
-    error = (w_ref - w_recon).abs()
-
-    # Recompute the scale from w_ref, then broadcast it into a same-shape bound
-    if quant_mode == 'int8':
-        scale = compute_channel_scale_from_ref(w_ref, max_rep=127.0)
-    elif quant_mode == 'fp8':
-        scale = compute_channel_scale_from_ref(w_ref, max_rep=448.0)
-    elif quant_mode == 'mxfp4':
-        scale = compute_group_scale_from_ref(w_ref, group_size)
-    elif quant_mode == 'int4':
-        # absmax path: scale = clamp(absmax/7, eps); the mse path is out of scope
-        scale = compute_channel_scale_from_ref(w_ref, max_rep=7.0)
-    else:
-        raise ValueError(f"Unknown quant_mode: {quant_mode}")
-
-    bound = scale.abs() * half_max_gap
-
-    # broadcast bound to w_ref shape
-    if quant_mode == 'mxfp4':
-        original_shape = w_ref.shape
-        flat_cols = math.prod(original_shape[1:]) if w_ref.dim() > 1 else original_shape[0]
-        bound = bound.unsqueeze(-1).expand(-1, -1, group_size).reshape(w_ref.shape[0], -1)
-        bound = bound[:, :flat_cols].reshape(original_shape)
-    elif bound.dim() < w_ref.dim():
-        bound = bound.view(-1, *([1] * (w_ref.dim() - 1)))
-        bound = bound.expand(w_ref.shape)
-
-    # NaN makes `>` False, which would silently pass a broken reconstruction.
     evaluable = torch.isfinite(error) & torch.isfinite(bound)
     nonfinite = int((~evaluable).sum().item())
 
@@ -405,7 +364,7 @@ def compute_bound_check(w_ref: torch.Tensor, w_recon: torch.Tensor,
 
     # Count elements near max_over_ratio (tolerance 0.01); -inf slots don't match.
     max_over_count = (ratio_full >= max_over_ratio - 0.01).sum().item()
-    total = w_ref.numel()
+    total = error.numel()
     max_over_pct = max_over_count / total * 100 if total > 0 else 0.0
 
     # kthvalue can't skip -inf; compact the evaluable slice for p99.
@@ -432,3 +391,98 @@ def compute_bound_check(w_ref: torch.Tensor, w_recon: torch.Tensor,
     if return_bound:
         return result, bound
     return result
+
+
+def compute_bound_check(w_ref: torch.Tensor, w_recon: torch.Tensor,
+                        half_max_gap: float, quant_mode: str = 'int8',
+                        group_size: int = 32, return_bound: bool = False,
+                        skip_tail_stats: bool = False) -> dict:
+    """
+    Run the quantization-error bound check.
+
+    Args:
+        w_ref: original weights (float32)
+        w_recon: dequantized weights (float32)
+        half_max_gap: max half-gap of the format
+        quant_mode: 'int8', 'fp8', 'mxfp4', 'int4' (int4 covers the absmax path only)
+        group_size: MXFP group size (default 32)
+        return_bound: whether to also return the bound tensor
+        skip_tail_stats: keep violations / boundary / max_over_ratio and skip the three
+            stats that need a global quantile or max and cannot be merged from chunks.
+            Callers chunking along dim 0 (inline verify) must enable it.
+
+    Returns:
+        dict with violations, nonfinite, boundary, max_over_ratio. Non-finite
+        elements are reported in `nonfinite` and also included in `violations`.
+    """
+    error = (w_ref - w_recon).abs()
+
+    # Recompute the scale from w_ref, then broadcast it into a same-shape bound
+    if quant_mode == 'int8':
+        scale = compute_channel_scale_from_ref(w_ref, max_rep=127.0)
+    elif quant_mode == 'fp8':
+        scale = compute_channel_scale_from_ref(w_ref, max_rep=448.0)
+    elif quant_mode == 'mxfp4':
+        scale = compute_group_scale_from_ref(w_ref, group_size)
+    elif quant_mode == 'int4':
+        # absmax path: scale = clamp(absmax/7, eps); the mse path is out of scope
+        scale = compute_channel_scale_from_ref(w_ref, max_rep=7.0)
+    else:
+        raise ValueError(f"Unknown quant_mode: {quant_mode}")
+
+    bound = scale.abs() * half_max_gap
+
+    # broadcast bound to w_ref shape
+    if quant_mode == 'mxfp4':
+        original_shape = w_ref.shape
+        flat_cols = math.prod(original_shape[1:]) if w_ref.dim() > 1 else original_shape[0]
+        bound = bound.unsqueeze(-1).expand(-1, -1, group_size).reshape(w_ref.shape[0], -1)
+        bound = bound[:, :flat_cols].reshape(original_shape)
+    elif bound.dim() < w_ref.dim():
+        bound = bound.view(-1, *([1] * (w_ref.dim() - 1)))
+        bound = bound.expand(w_ref.shape)
+
+    return _score_bound(error, bound, skip_tail_stats, return_bound)
+
+
+def compute_nvfp4_bound_check(w_ref: torch.Tensor, w_recon: torch.Tensor,
+                              local_scale: torch.Tensor,
+                              global_scale: torch.Tensor,
+                              group_size: int = NVFP4_GROUP_SIZE,
+                              skip_tail_stats: bool = False,
+                              return_bound: bool = False):
+    """Score against the exact E2M1 grid bound.
+
+    ``eff = local_scale / global_scale`` is the per-group step; a correctly
+    rounded code is within one ``eff`` of the reference (the 4-to-6 gap has
+    half-gap 1.0), and values above the ``6 * eff`` peak add the clipping excess.
+    The bound trusts the stored scales, so a zero scale on a non-empty group
+    (which would reconstruct zeros and pass the ratio at exactly 1.0) is reported
+    as a violation.
+    """
+    if w_ref.shape != w_recon.shape:
+        raise ValueError(
+            f"NVFP4 reference shape {list(w_ref.shape)} does not match "
+            f"reconstruction {list(w_recon.shape)}"
+        )
+    eff = nvfp4_effective_scale(local_scale, global_scale, group_size)
+    if eff.shape[-1] != w_ref.shape[-1]:
+        raise ValueError(
+            f"NVFP4 local scale covers {eff.shape[-1]} columns, reference has "
+            f"{w_ref.shape[-1]}"
+        )
+    ref = w_ref.float()
+    groups = ref.shape[-1] // group_size
+    group_amax = ref.reshape(*ref.shape[:-1], groups, group_size).abs().amax(dim=-1)
+    # Byte zero is FP8 zero, so a uint8 scale needs no float8 view here.
+    stored = local_scale.to(torch.float32).reshape(group_amax.shape)
+    zero_scale = (group_amax > 0) & (stored == 0)
+
+    bound = eff + torch.relu(ref.abs() - NVFP4_MAX * eff)
+    error = (ref - w_recon.float()).abs()
+    if return_bound:
+        result, bound_out = _score_bound(error, bound, skip_tail_stats, True)
+    else:
+        result = _score_bound(error, bound, skip_tail_stats, False)
+    result["violations"] += int(zero_scale.sum().item())
+    return (result, bound_out) if return_bound else result

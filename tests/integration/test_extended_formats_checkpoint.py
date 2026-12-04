@@ -217,18 +217,31 @@ def _assert_compressed_config(config, scheme):
     assert qconfig["format"] == {
         "W8A8": "int-quantized", "FP8_DYNAMIC": "float-quantized",
         "FP8_BLOCK": "float-quantized", "MXFP4": "mxfp4-pack-quantized",
+        "NVFP4": "nvfp4-pack-quantized",
     }[scheme]
     assert set(qconfig["config_groups"]) == {scheme}
     group = qconfig["config_groups"][scheme]
     assert group["targets"] == ["Linear"]
-    assert group["weights"]["num_bits"] == (4 if scheme == "MXFP4" else 8)
+    assert group["weights"]["num_bits"] == (4 if scheme in ("MXFP4", "NVFP4") else 8)
     quant_type = "int" if scheme == "W8A8" else "float"
     assert group["weights"]["type"] == quant_type
     assert group["weights"]["symmetric"] is True
     assert group["weights"]["dynamic"] is False
     assert group["weights"]["strategy"] == {
-        "W8A8": "channel", "FP8_DYNAMIC": "channel", "FP8_BLOCK": "block", "MXFP4": "group",
+        "W8A8": "channel", "FP8_DYNAMIC": "channel", "FP8_BLOCK": "block",
+        "MXFP4": "group", "NVFP4": "tensor_group",
     }[scheme]
+    assert set(qconfig["ignore"]) == {"lm_head"}
+    if scheme == "NVFP4":
+        # CT's NVFP4 preset: activation scales are runtime-computed (dynamic local).
+        assert group["weights"]["group_size"] == 16
+        activation = group["input_activations"]
+        assert activation["dynamic"] == "local"
+        assert activation["num_bits"] == 4 and activation["strategy"] == "tensor_group"
+        assert activation["group_size"] == 16
+        # post_train() strips scale_dtype; see test_w8a8_checkpoint.py.
+        assert "scale_dtype" not in group["weights"]
+        return
     activation = group["input_activations"]
     assert activation["dynamic"] is True
     assert activation["num_bits"] == group["weights"]["num_bits"]
@@ -239,7 +252,6 @@ def _assert_compressed_config(config, scheme):
         assert activation["group_size"] == 128
     elif scheme == "MXFP4":
         assert group["weights"]["group_size"] == activation["group_size"] == 32
-    assert set(qconfig["ignore"]) == {"lm_head"}
 
 
 @pytest.mark.parametrize("backend,scheme,naming", [
@@ -585,6 +597,108 @@ def test_int4_to_mxfp4_checkpoint(checkpoint_factory, build_conversion, recipe_f
     _assert_compressed_config(config, "MXFP4")
     assert config["text_config"]["quantization_config"] == config["quantization_config"]
     assert config["text_config"]["test_sentinel"] == "text-preserve"
+
+
+@pytest.mark.cpu
+def test_bf16_to_nvfp4_checkpoint(checkpoint_factory, build_conversion, recipe_factory):
+    import torch
+
+    case = checkpoint_factory(src="bf16", src_shape=(128, 128), text_quant=True)
+    source = case.source
+    recipe = _engine_recipe(recipe_factory, [
+        {"name": "weights", "match": source.name, "dst": "NVFP4"},
+    ], primary_scheme="NVFP4", scale_naming="underscore")
+    conversion = build_conversion(case, custom_recipe=recipe)
+
+    # Reference values [0.5, -6, 1.5, 4] map to E2M1 codes [1, 15, 3, 6] and
+    # amax 6 makes the effective step exactly 1.0, so the packed bytes are fixed.
+    byte_row = torch.tensor([0xF1, 0x63], dtype=torch.uint8).repeat(32)
+    expected = {
+        "x.bias": case.tensors["x.bias"], "lm_head.weight": case.tensors["lm_head.weight"],
+        "x.weight_packed": byte_row.repeat(128, 1),
+        "x.weight_scale": torch.full((128, 8), 448, dtype=torch.float32).to(
+            torch.float8_e4m3fn),
+        "x.weight_global_scale": torch.tensor([1.0 / (6.0 / 2688.0)], dtype=torch.float32),
+    }
+    source_of = {"x.bias": "x.bias", "lm_head.weight": "lm_head.weight",
+                 **{key: source.name for key in (
+                     "x.weight_packed", "x.weight_scale", "x.weight_global_scale")}}
+    config = _run_and_check(case, conversion, expected, source_of)
+    _assert_compressed_config(config, "NVFP4")
+    assert config["text_config"]["quantization_config"] == config["quantization_config"]
+    assert config["text_config"]["test_sentinel"] == "text-preserve"
+
+
+@pytest.mark.cpu
+def test_expert_unpack_to_nvfp4_checkpoint(checkpoint_factory, build_conversion, recipe_factory):
+    import torch
+
+    copies = _copies()
+    weight = torch.tensor([0.5, -6.0, 1.5, 4.0], dtype=torch.bfloat16).repeat(2, 4, 16)
+    case = checkpoint_factory(text_quant=True, expert_markers=True, custom_shards=[
+        {"x.gate_up_proj": weight, "x.bias": copies["x.bias"]},
+        {"lm_head.weight": copies["lm_head.weight"]}])
+    recipe = _engine_recipe(recipe_factory, [
+        {"name": "experts", "match": "x.gate_up_proj", "dst": "NVFP4", "expert_mode": "unpack"},
+    ], primary_scheme="NVFP4", scale_naming="underscore", verify="bound")
+    conversion = build_conversion(case, custom_recipe=recipe)
+
+    byte_row = torch.tensor([0xF1, 0x63], dtype=torch.uint8).repeat(16)
+    expected = dict(copies)
+    for expert in range(2):
+        base = f"x.{expert}.gate_up_proj.weight"
+        expected.update({
+            f"{base}_packed": byte_row.repeat(4, 1),
+            f"{base}_scale": torch.full((4, 4), 448, dtype=torch.float32).to(
+                torch.float8_e4m3fn),
+            f"{base}_global_scale": torch.tensor(
+                [1.0 / (6.0 / 2688.0)], dtype=torch.float32),
+        })
+    source_of = {**{key: key for key in copies},
+                 **{key: "x.gate_up_proj" for key in expected if key.startswith("x.0.")
+                    or key.startswith("x.1.")}}
+    config = _run_and_check(case, conversion, expected, source_of)
+    _assert_compressed_config(config, "NVFP4")
+    assert config["text_config"]["quantization_config"] == config["quantization_config"]
+    assert config["expert_dtype"] == config["text_config"]["expert_dtype"] == "fp4"
+    report = json.loads((case.output / "qlean_verify" / "verify_run_info.json").read_text())
+    assert report["error_rows"] == 0 and report["violation_shards"] == 0
+    assert report["by_scheme_status"] == {"NVFP4|ok": 2}
+
+
+@pytest.mark.cpu
+def test_expert_fused_to_nvfp4_checkpoint(checkpoint_factory, build_conversion, recipe_factory):
+    import torch
+
+    copies = _copies()
+    weight = torch.tensor([0.5, -6.0, 1.5, 4.0], dtype=torch.bfloat16).repeat(2, 4, 16)
+    case = checkpoint_factory(text_quant=True, expert_markers=True, custom_shards=[
+        {"x.gate_up_proj": weight, "x.bias": copies["x.bias"]},
+        {"lm_head.weight": copies["lm_head.weight"]}])
+    recipe = _engine_recipe(recipe_factory, [
+        {"name": "experts", "match": "x.gate_up_proj", "dst": "NVFP4"},
+    ], primary_scheme="NVFP4", scale_naming="underscore",
+        verify="bound")
+    conversion = build_conversion(case, custom_recipe=recipe)
+
+    # Fused keys survive; each expert keeps its own global divisor ([E, 1]).
+    byte_row = torch.tensor([0xF1, 0x63], dtype=torch.uint8).repeat(16)
+    expected = dict(copies)
+    expected.update({
+        "x.gate_up_proj_packed": byte_row.repeat(2, 4, 1),
+        "x.gate_up_proj_scale": torch.full((2, 4, 4), 448, dtype=torch.float32).to(
+            torch.float8_e4m3fn),
+        "x.gate_up_proj_global_scale": torch.full(
+            (2, 1), 1.0 / (6.0 / 2688.0), dtype=torch.float32),
+    })
+    source_of = {**{key: key for key in copies},
+                 **{key: "x.gate_up_proj" for key in expected
+                    if key.startswith("x.gate_up_proj_")}}
+    config = _run_and_check(case, conversion, expected, source_of)
+    _assert_compressed_config(config, "NVFP4")
+    report = json.loads((case.output / "qlean_verify" / "verify_run_info.json").read_text())
+    assert report["error_rows"] == 0 and report["violation_shards"] == 0
+    assert report["by_scheme_status"] == {"NVFP4|ok": 1}
 
 
 @pytest.mark.parametrize("kind", [

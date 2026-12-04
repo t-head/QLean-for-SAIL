@@ -41,7 +41,7 @@ quant_stage:
 
       # Regions: first match wins; every pattern must match source tensors.
       # src: bf16 | fp8_block | nvfp4 | int4 | mxfp4 | mxfp8 (case-insensitive).
-      # dst: W8A8 | MXFP4 | FP8_DYNAMIC | FP8_BLOCK | bf16 | passthrough.
+      # dst: W8A8 | MXFP4 | NVFP4 | FP8_DYNAMIC | FP8_BLOCK | bf16 | passthrough.
       regions:                          # Required; nonempty ordered list.
         - name: ignore                  # Copy unquantized tensors; omit src/dst.
           match:                        # Optional (default: "*"); full-name glob or OR list; no re:.
@@ -66,7 +66,7 @@ quant_stage:
 
 | Field | Default | Notes |
 |:---|:---|:---|
-| `primary_scheme` | — | The scheme recorded in the output `config.json`: `W8A8` \| `FP8_BLOCK` \| `FP8_DYNAMIC` \| `MXFP4`. Each region's own `dst` is what actually quantizes a tensor; `primary_scheme` is the global label, required when `config_writer: compressed_tensors` |
+| `primary_scheme` | — | The scheme recorded in the output `config.json`: `W8A8` \| `FP8_BLOCK` \| `FP8_DYNAMIC` \| `MXFP4` \| `NVFP4`. Each region's own `dst` is what actually quantizes a tensor; `primary_scheme` is the global label, required when `config_writer: compressed_tensors` |
 | `config_writer` | `compressed_tensors` | `compressed_tensors` writes standard `quantization_config`; `none` skips this writer |
 | `sglang_wa` | `auto` | Inject an sglang weight/activation block into the config. `auto` enables it only for MXFP4; override with `true` / `false` |
 | `scale_naming` | `underscore` | Output scale key style: `underscore` → `x.weight_scale`, `dot` → `x.scale`. Match whatever the target runtime expects |
@@ -103,7 +103,7 @@ quant_stage:
 | `name` | required | Unique across regions; appears in the `[region hits]` report |
 | `match` | `*` | Full tensor-name glob, or a list of globs (OR). `*` spans dots. Regex is rejected |
 | `src` | `bf16` | Source format: `bf16` \| `fp8_block` \| `nvfp4` \| `int4` \| `mxfp4` \| `mxfp8`, case-insensitive |
-| `dst` | copy | Target format: `W8A8` \| `FP8_BLOCK` \| `FP8_DYNAMIC` \| `MXFP4` \| `bf16` \| `passthrough` (see the rules below for what omitting it means) |
+| `dst` | copy | Target format: `W8A8` \| `FP8_BLOCK` \| `FP8_DYNAMIC` \| `MXFP4` \| `NVFP4` \| `bf16` \| `passthrough` (see the rules below for what omitting it means) |
 | `when` | `always` | `always` \| `has_source_scale` \| `no_source_scale`. Narrows the region to tensors whose source does / does not carry scale metadata — e.g. `when: has_source_scale` lets one region act on FP8 tensors (which ship a scale key) |
 
 Beyond these, a region supports a few advanced reshape knobs (`transpose`, `split_gate_up`, `expert_mode`, `chunked`); see [`examples/EngineFullReference.yaml`](../examples/EngineFullReference.yaml).
