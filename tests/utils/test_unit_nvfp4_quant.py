@@ -86,6 +86,22 @@ def test_encoder_amax_is_chunked_and_matches_full_reduction(monkeypatch):
     assert local.float()[6, 0] == 448.0
 
 
+def test_group_scale_does_not_overflow_fp32():
+    import torch
+    from qlean.utils.nvfp4_quant import nvfp4_weight_dequant, nvfp4_weight_quant
+
+    # 448 * 3e38 overflows FP32, so both scales would clamp to 448 and the
+    # 1e36 group would quantize to zero.
+    weight = torch.empty(1, 32)
+    weight[0, :16], weight[0, 16:] = 3e38, 1e36
+    packed, local, global_scale = nvfp4_weight_quant(weight)
+
+    assert local[0].tolist() == [448.0, 1.5]
+    recon = nvfp4_weight_dequant(packed, local, global_scale)
+    torch.testing.assert_close(recon[0, :16], torch.full((16,), 3e38), rtol=1e-3, atol=0)
+    torch.testing.assert_close(recon[0, 16:], torch.full((16,), 1e36), rtol=2e-2, atol=0)
+
+
 @pytest.mark.parametrize("value", [float("nan"), float("inf")], ids=["nan", "inf"])
 def test_encoder_rejects_non_finite_weights(value):
     import torch

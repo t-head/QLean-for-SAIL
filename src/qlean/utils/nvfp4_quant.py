@@ -122,7 +122,12 @@ def nvfp4_weight_quant(
         chunk = weight[start:end].float()
         group_amax = chunk.view(end - start, groups, group_size).abs().amax(dim=2)
         # Stored FP8 scale = 448 * group_amax / amax (group_amax / 6 per step).
-        local_fp8 = (NVFP4_FP8_MAX * group_amax / amax).clamp(max=NVFP4_FP8_MAX)
+        local_fp8 = NVFP4_FP8_MAX * group_amax / amax
+        # The product overflows FP32 once amax nears 3e38, which would clamp every
+        # group to 448; overflowing entries take the ratio first instead.
+        local_fp8 = torch.where(
+            torch.isinf(local_fp8), NVFP4_FP8_MAX * (group_amax / amax), local_fp8
+        ).clamp(max=NVFP4_FP8_MAX)
         local_fp8 = local_fp8.to(torch.float8_e4m3fn).float()
         # Rounding can underflow a tiny group scale to zero; CT stores 0.125 there.
         local_fp8 = torch.where(
