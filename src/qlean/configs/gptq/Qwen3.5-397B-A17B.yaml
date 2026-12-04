@@ -1,0 +1,17 @@
+quant_stage:
+  quant_modifiers:
+    GPTQModifier:
+      targets:
+        - "Linear"
+      scheme: INT8_CHANNEL
+      dampening_frac: 0.001
+      actorder: static
+      offload_hessians: false
+      ignore:
+        - 're:.*lm_head'
+        - 're:visual.*'
+        - 're:model.visual.*'
+        - 're:.*mlp.gate$'
+        - 're:.*embed_tokens$'
+        - 're:.*shared_expert_gate$'
+        - 're:.*linear_attn.*'

@@ -1,0 +1,20 @@
+quant_stage:
+  quant_modifiers:
+    GPTQModifier:
+      targets:
+        - "Linear"
+      scheme: MXFP4
+      dampening_frac: 0.001
+      actorder: static
+      offload_hessians: false
+      ignore:
+        - 're:.*lm_head$'
+        - 're:.*block_sparse_moe\.gate$'
+        - 're:.*embed_tokens.*'
+        - 're:.*input_layernorm.*'
+        - 're:.*post_attention_layernorm.*'
+        - 're:.*mlp\.down_proj.*'
+        - 're:.*mlp\.up_proj.*'
+        - 're:.*mlp\.gate_proj.*'
+        - 're:.*self_attn.*'
+        - 're:.*shared_experts.*'
