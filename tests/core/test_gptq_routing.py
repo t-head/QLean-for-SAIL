@@ -17,6 +17,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+pytest.importorskip("qlean.modifiers.gptq.base", reason="requires the qlean[gptq] extra")
+
 import torch
 import yaml
 from compressed_tensors.utils.match import match_name, match_named_modules
