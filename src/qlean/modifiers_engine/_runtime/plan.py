@@ -364,7 +364,7 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
                 f"quant received {weight.dim()}D (shape={list(weight.shape)}); "
                 f"passing unchanged to weight_quant"
             )
-        qw, qs = weight_quant(op_input_view(op, weight), scheme)
+        qw, qs = weight_quant(op_input_view(op, weight), scheme, cfg)
         return [(out_base, qw), (scale_name, qs)]
 
     if kind == "quant_int4_groupwise":
@@ -400,7 +400,7 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
             int8_w, scale = _int4_channel_weight_quant_for_cfg(cur, cfg)
             qw, qs = _pack_int4_acext(int8_w), scale
         else:
-            qw, qs = weight_quant(cur, scheme)
+            qw, qs = weight_quant(cur, scheme, cfg)
         return [(out_base, qw), (_quant_scale_name(op), qs)]
 
     raise ValueError(f"Unknown op type '{kind}'; registered: {sorted(OP_TYPES)}")
@@ -550,7 +550,7 @@ def _stream_row_wise_quant(ctx, name, weight: LazyWeight, plan: Plan) -> list:
         # Do not cast source scales to float: the MX kernel consumes raw e8m0 bytes.
         s = ctx.get_slice(src_scale, a, b)
         wf = dequantize_mxfp8(w, s, target_dtype=target_dtype)
-        qw, qs = weight_quant(wf, scheme)
+        qw, qs = weight_quant(wf, scheme, ctx.transform_cfg)
         if out_buf is None:
             # Keep only the full CPU output and one chunk's intermediates in memory.
             out_buf = torch.empty(M, qw.shape[1], dtype=qw.dtype)

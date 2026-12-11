@@ -43,12 +43,14 @@ def get_checkpoint_files(model_stub: str | os.PathLike) -> List[str]:
 
 
 def walk_file_paths(root_dir: str, ignore: str | None = None) -> List[str]:
-    """List immediate file names, excluding names with the optional ignore prefix."""
+    """List relative file paths recursively, excluding the optional ignore prefix."""
     all_files = []
-    for filename in os.listdir(root_dir):
-        filepath = os.path.join(root_dir, filename)
-        if os.path.isfile(filepath):
-            rel_path = filename
-            if not (ignore and rel_path.startswith(ignore)):
-                all_files.append(rel_path)
-    return all_files
+    for root, dirs, filenames in os.walk(root_dir):
+        if ignore:
+            dirs[:] = [name for name in dirs if not name.startswith(ignore)]
+        for filename in filenames:
+            if ignore and filename.startswith(ignore):
+                continue
+            path = os.path.join(root, filename)
+            all_files.append(os.path.relpath(path, root_dir))
+    return sorted(all_files)

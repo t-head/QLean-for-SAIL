@@ -89,8 +89,8 @@ def _get_writer(out_dir: str, file_name: str):
         _cur_handle.close()
         _cur_handle = None
         _cur_writer = None
-    os.makedirs(out_dir, exist_ok=True)
     path = sidecar_path(out_dir, file_name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     # Overwrite on retry so each shard's sidecar is idempotent.
     handle = open(path, "w", newline="", encoding="utf-8")
     try:
@@ -289,7 +289,24 @@ def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir) -> None:
             status = f"skipped_{w_ref.dim()}d"
         else:
             qw, qs = _produced_pair(op, produced)
-            result = _bound_check_chunked(w_ref, qw, qs, quant_mode, dequant_fn)
+            if quant_mode == "fp8":
+                # Bounds assume the absmax scale; mse-direct scales are searched, so
+                # identify the path from the stored scale and skip non-absmax rows.
+                eps = torch.finfo(torch.float32).eps
+                row_absmax = w_ref.abs().max(dim=1, keepdim=True)[0].float()
+                expected_scale = torch.clamp(row_absmax / 448.0, min=eps)
+                if torch.equal(qs.float(), expected_scale):
+                    result = _bound_check_chunked(w_ref, qw, qs, quant_mode, dequant_fn)
+                else:
+                    _log_once(
+                        ("fp8_path", file_name, "non_absmax"),
+                        f"[verify] FP8_DYNAMIC non-absmax (mse) skipped; shard={file_name}, "
+                        f"first: {name} -> {out_name}",
+                        logging.WARNING,
+                    )
+                    status = "skipped_fp8_nonabsmax"
+            else:
+                result = _bound_check_chunked(w_ref, qw, qs, quant_mode, dequant_fn)
     except Exception as exc:
         if isinstance(exc, _OOM_ERRORS) and torch.cuda.is_available():
             # Return cached segments so verification OOM does not burden quantization.

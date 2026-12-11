@@ -474,6 +474,7 @@ def _process_shards(rank: int, device_index: int, files: list,
             logger.info(f"[rank{rank}] Processing {n} shards (device={device})")
         for i, (file_name, resolved_path) in enumerate(files):
             out_path = os.path.join(spec.save_path, file_name)
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
             if spec.resume:
                 resumed = _try_resume_shard(resolved_path, out_path, file_name, spec)
@@ -747,7 +748,7 @@ def partition_by_bytes(source_files: list, n_gpus: int) -> list:
 
 
 def _existing_outputs(save_path: str) -> list:
-    return sorted(glob(os.path.join(save_path, "*.safetensors")))
+    return sorted(glob(os.path.join(save_path, "**", "*.safetensors"), recursive=True))
 
 
 def _clean_outputs(save_path: str) -> None:
