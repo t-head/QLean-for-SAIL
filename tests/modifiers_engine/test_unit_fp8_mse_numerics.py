@@ -1,0 +1,150 @@
+# Copyright (c) 2025-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
+# All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""FP8 channelwise (FP8_DYNAMIC) absmax and mse-direct quantization references."""
+
+import pytest
+
+pytestmark = [pytest.mark.unit, pytest.mark.cpu]
+
+
+def _row_search_reference(rows, divisors):
+    """Per-row candidate search with native FP8 rounding, keeping the first on ties."""
+    import torch
+
+    qmin = torch.finfo(torch.float8_e4m3fn).min
+    qmax = torch.finfo(torch.float8_e4m3fn).max
+    eps = torch.finfo(torch.float32).eps
+    codes, scales = [], []
+    for row in rows:
+        values = torch.tensor(row, dtype=torch.float32)
+        peak = values.abs().max()
+        best = None
+        for divisor in divisors:
+            scale = torch.clamp(peak / divisor, min=eps)
+            quant = torch.clamp(values / scale, qmin, qmax).to(torch.float8_e4m3fn)
+            error = ((values - quant.float() * scale) ** 2).sum()
+            if best is None or error < best[0]:
+                best = (error, quant, scale)
+        codes.append(best[1].float().tolist())
+        scales.append([best[2].item()])
+    return codes, scales
+
+
+@pytest.mark.parametrize("values, divisors", [
+    ([[8, 1, 1, 1], [-8, 1, 1, 1], [8, 0, 0, 0], [0, 0, 0, 0]], (224, 448)),
+    ([[8, 4, 0, 0]], (224, 336, 448)),
+    ([[7, 1.5, -1.5, 0]], (448,)),
+    ([[0.3, 0.1, -0.2, 0.05, -0.01, 0.02, 0.001, 0]], (224, 280, 336, 392, 448)),
+])
+def test_mse_matches_independent_candidate_search(tensor_factory, values, divisors):
+    import torch
+    from qlean.modifiers.utils import fp8_channel_weight_quant_mse
+
+    weight = tensor_factory((len(values), len(values[0])), pattern="zeros")
+    weight.copy_(torch.tensor(values, dtype=torch.float32))
+    expected_codes, expected_scales = _row_search_reference(values, divisors)
+
+    codes, scale = fp8_channel_weight_quant_mse(
+        weight, divisors[0], divisors[-1],
+        divisors[1] - divisors[0] if len(divisors) > 1 else 1,
+    )
+
+    torch.testing.assert_close(codes.float(), torch.tensor(expected_codes),
+                               rtol=0, atol=0)
+    torch.testing.assert_close(scale, torch.tensor(expected_scales),
+                               rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype_name", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("grid", [(224, 448, 8), (336, 448, 16)])
+def test_mse_wide_grid_dtype_experts_and_absmax_bound(dtype_name, batched, grid):
+    import torch
+    from qlean.modifiers.utils import weight_quant
+
+    torch.manual_seed(0)
+    weight = torch.randn(3, 64, dtype=getattr(torch, dtype_name))
+    weight[1] = 0
+    if batched:
+        weight = torch.stack((weight, -weight * 2))
+    before = weight.clone()
+    low, high, step = grid
+    cfg = dict(scale_search="mse", fp8_mse_divisor_min=low,
+               fp8_mse_divisor_max=high, fp8_mse_divisor_step=step)
+
+    codes, scale = weight_quant(weight, "FP8_DYNAMIC", cfg)
+    abs_codes, abs_scale = weight_quant(weight, "FP8_DYNAMIC")
+
+    assert codes.dtype == torch.float8_e4m3fn
+    mse = ((weight.float() - codes.float() * scale) ** 2).mean(-1)
+    baseline = ((weight.float() - abs_codes.float() * abs_scale) ** 2).mean(-1)
+    # The grid includes 448 (the absmax divisor), so MSE cannot be worse.
+    assert 448 in [low + i * step for i in range(round((high - low) / step) + 1)]
+    assert (mse <= baseline + 1e-7).all()
+    torch.testing.assert_close(weight, before, rtol=0, atol=0)
+
+
+def test_zero_rows_keep_eps_scale_floor(tensor_factory):
+    import torch
+    from qlean.modifiers.utils import fp8_channel_weight_quant_mse
+
+    weight = tensor_factory((2, 8), pattern="zeros")
+    codes, scale = fp8_channel_weight_quant_mse(weight, 224.0, 448.0, 8.0)
+    eps = torch.finfo(torch.float32).eps
+    torch.testing.assert_close(codes.float(), torch.zeros(2, 8), rtol=0, atol=0)
+    torch.testing.assert_close(scale, torch.full((2, 1), eps), rtol=0, atol=0)
+
+
+def test_default_and_absmax_cfg_match_absmax_path(tensor_factory):
+    import torch
+    from qlean.modifiers.utils import fp8_channel_weight_quant, weight_quant
+
+    weight = tensor_factory((4, 16), seed=3)
+    expected_w, expected_s = fp8_channel_weight_quant(weight)
+    for cfg in (None, {}, {"scale_search": "absmax"}):
+        qw, qs = weight_quant(weight, "FP8_DYNAMIC", cfg)
+        torch.testing.assert_close(qw.float(), expected_w.float(), rtol=0, atol=0)
+        torch.testing.assert_close(qs, expected_s, rtol=0, atol=0)
+
+
+def test_execute_op_routes_mse_cfg(tensor_factory):
+    import torch
+    from qlean.modifiers.utils import weight_quant
+    from qlean.modifiers_engine._runtime.plan import execute_op
+
+    weight = tensor_factory((4, 16), seed=5)
+    cfg = dict(scale_search="mse", fp8_mse_divisor_min=224.0,
+               fp8_mse_divisor_max=448.0, fp8_mse_divisor_step=8.0)
+    op = ("quant", "module.weight", "FP8_DYNAMIC")
+    produced = dict(execute_op(op, weight, cfg))
+    qw, qs = weight_quant(weight, "FP8_DYNAMIC", cfg)
+    torch.testing.assert_close(produced["module.weight"].float(), qw.float(),
+                               rtol=0, atol=0)
+    torch.testing.assert_close(produced["module.weight_scale"], qs, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cfg, message", [
+    ({"scale_search": "mse"}, "requires transform_cfg fields"),
+    ({"scale_search": "mse", "fp8_mse_divisor_min": 0, "fp8_mse_divisor_max": 448,
+      "fp8_mse_divisor_step": 8}, "Invalid MSE fp8 divisor grid"),
+    ({"scale_search": "mse", "fp8_mse_divisor_min": 448, "fp8_mse_divisor_max": 224,
+      "fp8_mse_divisor_step": 8}, "Invalid MSE fp8 divisor grid"),
+    ({"scale_search": "mse", "fp8_mse_divisor_min": 224, "fp8_mse_divisor_max": 448,
+      "fp8_mse_divisor_step": 0}, "Invalid MSE fp8 divisor grid"),
+])
+def test_invalid_search_configuration_fails(tensor_factory, cfg, message):
+    from qlean.modifiers.utils import weight_quant
+
+    with pytest.raises(ValueError, match=message):
+        weight_quant(tensor_factory((2, 4)), "FP8_DYNAMIC", cfg)
+
+
+@pytest.mark.parametrize("shape", [(4,), (1, 1, 2, 4)])
+def test_invalid_rank_fails(tensor_factory, shape):
+    from qlean.modifiers.utils import fp8_channel_weight_quant_mse
+
+    with pytest.raises(ValueError, match="Expected 2D"):
+        fp8_channel_weight_quant_mse(tensor_factory(shape), 224.0, 448.0, 8.0)

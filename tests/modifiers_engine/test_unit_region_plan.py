@@ -19,10 +19,10 @@ def quantizer_spy(monkeypatch):
 
     calls = []
 
-    def record(tensor, scheme):
+    def record(tensor, scheme, cfg=None):
         codes = torch.zeros_like(tensor, dtype=torch.int8)
         scale = torch.ones((*tensor.shape[:-1], 1), dtype=torch.float32, device=tensor.device)
-        calls.append(SimpleNamespace(tensor=tensor.clone(), scheme=scheme,
+        calls.append(SimpleNamespace(tensor=tensor.clone(), scheme=scheme, cfg=cfg,
                                      codes=codes, scale=scale))
         return codes, scale
 
