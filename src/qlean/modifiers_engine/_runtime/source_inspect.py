@@ -82,7 +82,12 @@ def inspect_source_regions(model_path: str, weight_map: dict,
             raise FileNotFoundError(
                 f"[source inspect] Shard referenced by weight_map does not exist: {path}"
             )
-    shard_names.update(path.name for path in Path(model_path).glob("*.safetensors"))
+    source = Path(model_path)
+    shard_names.update(
+        path.relative_to(source).as_posix()
+        for path in source.rglob("*.safetensors")
+        if not any(part.startswith(".cache") for part in path.relative_to(source).parts)
+    )
     headers = {}
     tensor_files = {}
     for file_name in sorted(shard_names):
@@ -94,6 +99,10 @@ def inspect_source_regions(model_path: str, weight_map: dict,
                     f"{tensor_files[key]!r} and {file_name!r}"
                 )
             tensor_files[key] = file_name
+
+    # Sidecar directories such as dspark/ may be absent from the top-level index.
+    for key, file_name in tensor_files.items():
+        weight_map.setdefault(key, file_name)
 
     for key, file_name in weight_map.items():
         if "." not in key or _is_scale_key(key):

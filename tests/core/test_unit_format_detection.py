@@ -127,3 +127,39 @@ def test_empty_directory_defaults_to_bf16(tmp_path):
     from qlean.core.utils import detect_input_format
 
     assert detect_input_format(str(tmp_path)) == "BF16"
+
+
+def test_checkpoint_discovery_recurses_into_dspark(tmp_path, tensor_factory):
+    from safetensors.torch import save_file
+    from qlean.utils import get_checkpoint_files
+
+    save_file({"root.weight": tensor_factory((1, 1))}, str(tmp_path / "model.safetensors"))
+    (tmp_path / "dspark").mkdir()
+    save_file(
+        {"dspark.weight": tensor_factory((1, 1))},
+        str(tmp_path / "dspark" / "model-dspark.safetensors"),
+    )
+    (tmp_path / ".cache").mkdir()
+    save_file({"cached.weight": tensor_factory((1, 1))}, str(tmp_path / ".cache" / "cached.safetensors"))
+
+    files = get_checkpoint_files(tmp_path)
+    weights = [(name, resolved) for name, resolved in files if name.endswith(".safetensors")]
+    assert [name for name, _ in weights] == ["dspark/model-dspark.safetensors", "model.safetensors"]
+    assert [resolved for _, resolved in weights] == [
+        str(tmp_path / "dspark" / "model-dspark.safetensors"),
+        str(tmp_path / "model.safetensors"),
+    ]
+
+
+def test_scale_scan_preserves_nested_shard_path(tmp_path, tensor_factory):
+    from safetensors.torch import save_file
+    from qlean.modifiers.utils import ensure_scales_in_weight_map
+
+    (tmp_path / "dspark").mkdir()
+    save_file(
+        {"x.weight_scale_inv": tensor_factory((1, 1))},
+        str(tmp_path / "dspark" / "model-dspark.safetensors"),
+    )
+    weight_map = {}
+    ensure_scales_in_weight_map(weight_map, str(tmp_path))
+    assert weight_map == {"x.weight_scale_inv": "dspark/model-dspark.safetensors"}

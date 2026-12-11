@@ -89,8 +89,8 @@ def _get_writer(out_dir: str, file_name: str):
         _cur_handle.close()
         _cur_handle = None
         _cur_writer = None
-    os.makedirs(out_dir, exist_ok=True)
     path = sidecar_path(out_dir, file_name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     # Overwrite on retry so each shard's sidecar is idempotent.
     handle = open(path, "w", newline="", encoding="utf-8")
     try:

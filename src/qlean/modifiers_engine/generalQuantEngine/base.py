@@ -35,7 +35,10 @@ from qlean.modifiers_engine._runtime.region_router import (
     derive_stream_map,
     report_region_hits,
 )
-from qlean.modifiers_engine._runtime.run_engine import copy_model_assets
+from qlean.modifiers_engine._runtime.run_engine import (
+    copy_model_assets,
+    sync_nested_checkpoint_metadata,
+)
 from qlean.modifiers_engine._runtime.source_inspect import inspect_source_regions, read_source_index
 from qlean.modifiers_engine._runtime.verify import verify_op, write_verify_summary
 
@@ -291,11 +294,12 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             json.dump(config, f, indent=2, ensure_ascii=False, sort_keys=True)
         self._write_config(config_file, stats, expert_dtype_paths,
                            update_text_quant_config=update_text_quant_config)
+        sync_nested_checkpoint_metadata(state.model.path, state.save_path)
         if verify_dir is not None:
             write_verify_summary(verify_dir, source_files, stats)
 
         state.model.model_ = [
-            (fn, os.path.join(state.save_path, os.path.basename(fn)))
+            (fn, os.path.join(state.save_path, fn))
             for fn, _ in source_files
         ]
 

@@ -71,9 +71,11 @@ def ensure_scales_in_weight_map(weight_map: dict, model_path: str) -> None:
         return
 
     logger.info("Scanning weight files for scales")
-    safetensor_files = sorted(glob(os.path.join(model_path, "*.safetensors")))
+    safetensor_files = sorted(glob(
+        os.path.join(model_path, "**", "*.safetensors"), recursive=True,
+    ))
     for st_file in safetensor_files:
-        file_name = os.path.basename(st_file)
+        file_name = os.path.relpath(st_file, model_path)
         with safe_open(st_file, framework="pt", device="cpu") as sf:
             for key in sf.keys():
                 if key.endswith(SCALE_SUFFIXES):

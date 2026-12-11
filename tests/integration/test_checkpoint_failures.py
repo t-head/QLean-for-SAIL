@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""File and writer-thread failures must not report successful conversion."""
+"""Checkpoint output failures and nested metadata contracts."""
 
 from functools import partial
 from pathlib import Path
@@ -149,3 +149,146 @@ def test_incomplete_source_copy_cannot_report_success(checkpoint_factory, build_
     with pytest.raises(exception, match=message):
         conversion.compressor.post_train(OtherArguments())
     _assert_not_completed(case, conversion, caplog)
+
+
+def test_unindexed_dspark_shard_is_quantized_and_written_recursively(
+    checkpoint_factory, build_conversion, recipe_factory,
+):
+    import shutil
+    from types import SimpleNamespace
+    from qlean.args import OtherArguments
+
+    case = checkpoint_factory(source_format="BF16")
+    source = case.path.parent / "nested-source"
+    shutil.copytree(case.path, source)
+    moved = case.shard_names[0]
+    (source / "dspark").mkdir()
+    (source / moved).rename(source / "dspark" / moved)
+    index_path = source / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    index["weight_map"] = {
+        key: value for key, value in index["weight_map"].items() if value != moved
+    }
+    index_path.write_text(json.dumps(index))
+    nested = SimpleNamespace(**vars(case))
+    nested.path = source
+    nested.output = case.path.parent / "nested-output"
+
+    recipe = recipe_factory(
+        regions=[
+            {"name": "kept", "match": ["lm_head.weight", "model.norm.weight"]},
+            {"name": "weights", "match": "*.weight", "src": "bf16", "dst": "W8A8"},
+            {"name": "fallback", "match": "*"},
+        ],
+        num_gpus=1, resume=False, sglang_wa=False, verify="bound",
+    )
+    conversion = build_conversion(nested, custom_recipe=recipe)
+    conversion.compressor.post_train(OtherArguments())
+
+    output_shard = nested.output / "dspark" / moved
+    assert output_shard.is_file()
+    output_index = json.loads((nested.output / "model.safetensors.index.json").read_text())
+    assert f"dspark/{moved}" in output_index["weight_map"].values()
+    assert (nested.output / "qlean_verify" / "dspark" / f"{Path(moved).stem}.csv").is_file()
+
+
+def test_nested_checkpoint_metadata_follows_final_output(tmp_path):
+    from qlean.modifiers_engine._runtime.run_engine import sync_nested_checkpoint_metadata
+
+    source = tmp_path / "source"
+    output = tmp_path / "output"
+    draft = source / "draft"
+    assets = source / "assets"
+    draft.mkdir(parents=True)
+    assets.mkdir()
+    output.mkdir()
+    final_quant = {
+        "quant_method": "compressed-tensors",
+        "ignore": ["draft", "model.keep"],
+        "ignored_layers": ["draft", "model.keep"],
+    }
+    source_config = {
+        "architectures": ["DraftModel"],
+        "quantization_config": {"quant_method": "mxfp8"},
+        "text_config": {
+            "hidden_size": 8,
+            "quantization_config": {"quant_method": "mxfp8"},
+        },
+    }
+    (draft / "config.json").write_text(json.dumps(source_config))
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": 123},
+        "weight_map": {"draft.weight": "old.safetensors"},
+    }))
+    plain_config = {"model_type": "unquantized"}
+    (assets / "config.json").write_text(json.dumps(plain_config))
+    (output / "config.json").write_text(json.dumps({
+        "quantization_config": final_quant,
+        "text_config": {"quantization_config": final_quant},
+    }))
+    (output / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": 999, "custom": "kept"},
+        "weight_map": {
+            "draft.weight": "draft/model.safetensors",
+            "draft.weight_scale": "draft/model.safetensors",
+            "model.keep.weight": "model.safetensors",
+        },
+    }))
+    (output / "draft").mkdir()
+    (output / "assets").mkdir()
+    (output / "assets" / "config.json").write_text(json.dumps(plain_config))
+
+    sync_nested_checkpoint_metadata(str(source), str(output))
+
+    nested = json.loads((output / "draft" / "config.json").read_text())
+    assert nested["architectures"] == ["DraftModel"]
+    assert nested["text_config"]["hidden_size"] == 8
+    scoped_quant = {**final_quant, "ignore": ["draft"], "ignored_layers": ["draft"]}
+    assert nested["quantization_config"] == scoped_quant
+    assert nested["text_config"]["quantization_config"] == scoped_quant
+    root = json.loads((output / "config.json").read_text())
+    root_quant = {
+        **final_quant,
+        "ignore": ["model.keep"],
+        "ignored_layers": ["model.keep"],
+    }
+    assert root["quantization_config"] == root_quant
+    assert root["text_config"]["quantization_config"] == root_quant
+    assert json.loads((output / "model.safetensors.index.json").read_text()) == {
+        "metadata": {"custom": "kept"},
+        "weight_map": {"model.keep.weight": "model.safetensors"},
+    }
+    assert json.loads((output / "assets" / "config.json").read_text()) == plain_config
+    assert json.loads((output / "draft" / "model.safetensors.index.json").read_text()) == {
+        "metadata": {},
+        "weight_map": {
+            "draft.weight": "model.safetensors",
+            "draft.weight_scale": "model.safetensors",
+        },
+    }
+
+
+def test_nested_checkpoint_index_requires_output_shards(tmp_path):
+    from qlean.modifiers_engine._runtime.run_engine import sync_nested_checkpoint_metadata
+
+    source = tmp_path / "source"
+    output = tmp_path / "output"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output.mkdir()
+    (output / "draft").mkdir()
+    (draft / "config.json").write_text(json.dumps({
+        "quantization_config": {"quant_method": "mxfp8"},
+    }))
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"draft.weight": "model.safetensors"},
+    }))
+    (output / "config.json").write_text(json.dumps({
+        "quantization_config": {"quant_method": "compressed-tensors"},
+    }))
+    (output / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"model.weight": "model.safetensors"},
+    }))
+
+    with pytest.raises(ValueError, match="Nested checkpoint 'draft' has no output shards"):
+        sync_nested_checkpoint_metadata(str(source), str(output))
