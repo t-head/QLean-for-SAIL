@@ -16,6 +16,7 @@ import torch
 from qlean.modifiers.utils import weight_quant
 from qlean.modifiers_engine._runtime.context import LazyWeight
 from qlean.modifiers_engine._runtime.scale_utils import find_scale_name
+from qlean.utils.nvfp4_quant import NVFP4_INPUT_GLOBAL_SCALE
 from qlean.utils.pack_acext_int4 import preprocess_weight_for_a8w4_torch
 
 logger = logging.getLogger(__name__)
@@ -237,6 +238,21 @@ def _pack_int4_acext(int8_weight: torch.Tensor) -> torch.Tensor:
     return packed.view(*weight_shape[:-1], weight_shape[-1] // 2)
 
 
+def _nvfp4_input_global_scale_name(out_base: str) -> str:
+    # Module-level key: x.weight -> x.input_global_scale, x.gate_up_proj -> x.input_global_scale.
+    if "." not in out_base:
+        raise ValueError(
+            f"NVFP4 out_base must be a module-qualified key to derive the activation "
+            f"global scale key, got {out_base!r}"
+        )
+    return f"{out_base.rsplit('.', 1)[0]}.input_global_scale"
+
+
+def _nvfp4_input_global_scale(device) -> torch.Tensor:
+    """Data-free activation global scale; the runtime computes the local scales."""
+    return torch.full((1,), NVFP4_INPUT_GLOBAL_SCALE, dtype=torch.float32, device=device)
+
+
 def op_output_names(op: tuple) -> list:
     kind = op[0]
     if kind == "quant_int4_groupwise":
@@ -245,6 +261,9 @@ def op_output_names(op: tuple) -> list:
         return [op[1]]
     if kind == "cast":
         return [op[1]]
+    if op_scheme(op) == "NVFP4":
+        return [f"{op[1]}_packed", _quant_scale_name(op), f"{op[1]}_global_scale",
+                _nvfp4_input_global_scale_name(op[1])]
     return [op[1], _quant_scale_name(op)]
 
 
@@ -354,7 +373,6 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
 
     if kind == "quant":
         _, out_base, scheme = op[:3]
-        scale_name = _quant_scale_name(op)
         if weight.element_size() not in (2, 4):
             raise ValueError(
                 f"quant requires a 2- or 4-byte source (bf16/fp16/fp32), got {weight.dtype}"
@@ -364,8 +382,16 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
                 f"quant received {weight.dim()}D (shape={list(weight.shape)}); "
                 f"passing unchanged to weight_quant"
             )
-        qw, qs = weight_quant(op_input_view(op, weight), scheme)
-        return [(out_base, qw), (scale_name, qs)]
+        outs = weight_quant(op_input_view(op, weight), scheme)
+        if scheme == "NVFP4":
+            outs = (*outs, _nvfp4_input_global_scale(weight.device))
+        names = op_output_names(op)
+        if len(outs) != len(names):
+            raise ValueError(
+                f"quant scheme {scheme!r} produced {len(outs)} tensors; "
+                f"expected {len(names)} ({names})"
+            )
+        return list(zip(names, outs))
 
     if kind == "quant_int4_groupwise":
         names = _int4_groupwise_output_names(op)
@@ -399,23 +425,35 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
                 )
             int8_w, scale = _int4_channel_weight_quant_for_cfg(cur, cfg)
             qw, qs = _pack_int4_acext(int8_w), scale
-        else:
-            qw, qs = weight_quant(cur, scheme)
-        return [(out_base, qw), (_quant_scale_name(op), qs)]
+            return [(out_base, qw), (_quant_scale_name(op), qs)]
+        outs = weight_quant(cur, scheme)
+        if scheme == "NVFP4":
+            outs = (*outs, _nvfp4_input_global_scale(cur.device))
+        names = op_output_names(op)
+        if len(outs) != len(names):
+            raise ValueError(
+                f"expert_quant scheme {scheme!r} produced {len(outs)} tensors; "
+                f"expected {len(names)} ({names})"
+            )
+        return list(zip(names, outs))
 
     raise ValueError(f"Unknown op type '{kind}'; registered: {sorted(OP_TYPES)}")
 
 
-def _plan_accepts_weight_map(plan_fn: Callable) -> bool:
+def _plan_accepts_param(plan_fn: Callable, param: str) -> bool:
     try:
         sig = inspect.signature(plan_fn)
     except ValueError:
         return False
     params = sig.parameters
     return (
-        "weight_map" in params
+        param in params
         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     )
+
+
+def _plan_accepts_weight_map(plan_fn: Callable) -> bool:
+    return _plan_accepts_param(plan_fn, "weight_map")
 
 
 def _expected_keys_accepts_weight_map(expected_output_keys: Callable) -> bool:
@@ -446,6 +484,7 @@ def make_hooks(plan_fn: Callable, *, on_plan: Optional[Callable] = None,
             ) from exc
 
     accepts_weight_map = _plan_accepts_weight_map(plan_fn)
+    accepts_decoded_shape = _plan_accepts_param(plan_fn, "decoded_shape")
 
     return (
         partial(
@@ -453,6 +492,7 @@ def make_hooks(plan_fn: Callable, *, on_plan: Optional[Callable] = None,
             plan_fn=plan_fn,
             on_plan=on_plan,
             accepts_weight_map=accepts_weight_map,
+            accepts_decoded_shape=accepts_decoded_shape,
             verify_fn=verify,
         ),
         partial(
@@ -465,9 +505,11 @@ def make_hooks(plan_fn: Callable, *, on_plan: Optional[Callable] = None,
 
 def _generic_process_tensor(
     ctx, file_name, name, weight, *, plan_fn, on_plan, accepts_weight_map: bool,
-    verify_fn=None,
+    accepts_decoded_shape: bool = False, verify_fn=None,
 ):
     kwargs = {"weight_map": ctx.weight_map} if accepts_weight_map else {}
+    if accepts_decoded_shape:
+        kwargs["decoded_shape"] = True
     plan = _normalize_plan(plan_fn(name, list(weight.shape), ctx.transform_cfg, **kwargs))
     if on_plan is not None:
         on_plan(name, plan, ctx)

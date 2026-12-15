@@ -98,6 +98,8 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
                 f"Unknown scale_naming: {self.scale_naming!r}, "
                 f"allowed: 'underscore' | 'dot'"
             )
+        if any(r.get("dst") == "NVFP4" for r in self.regions) and self.scale_naming == "dot":
+            raise ValueError("dst: NVFP4 requires scale_naming=underscore")
         if self.scale_search not in ("absmax", "mse"):
             raise ValueError(
                 f"Unknown scale_search: {self.scale_search!r}, "
@@ -134,6 +136,11 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
                     "dst=acext_int4"
                 )
         self._validate_passthrough_export()
+        nvfp4_regions = [r.get("name") for r in self.regions if r.get("dst") == "NVFP4"]
+        if nvfp4_regions and self._sglang_wa_enabled():
+            raise ValueError(
+                f"sglang_wa is not supported with NVFP4 regions {nvfp4_regions}"
+            )
         self.initialized_ = True
 
     def _validate_passthrough_export(self) -> None:
@@ -283,7 +290,7 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             )
 
         if self.config_writer == "compressed_tensors":
-            scheme_name, scheme = validate_scheme(self.primary_scheme)
+            scheme_name, scheme = validate_scheme(self.primary_scheme, engine=True)
             save_path = os.path.dirname(config_file)
             update_config(save_path, save_path, scheme_name, scheme, bf16_unq)
         elif self.config_writer == "mixed_precision_w4":
@@ -356,6 +363,7 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
         "FP8_BLOCK": "fp8",
         "acext_int4": "int4",
         "MXFP4": "fp4",
+        "NVFP4": "fp4",
     }
 
     def _update_expert_dtype(self, config_file: str, paths: list) -> None:

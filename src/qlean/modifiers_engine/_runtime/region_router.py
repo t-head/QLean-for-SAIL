@@ -31,8 +31,8 @@ def param_name(name: str) -> str:
 
 
 SRC_KINDS = ("bf16", "fp8_block", "nvfp4", "int4", "mxfp4", "mxfp8")
-DST_KINDS = ("bf16", "W8A8", "MXFP4", "FP8_DYNAMIC", "FP8_BLOCK", "acext_int4",
-             "passthrough")
+DST_KINDS = ("bf16", "W8A8", "MXFP4", "NVFP4", "FP8_DYNAMIC",
+             "FP8_BLOCK", "acext_int4", "passthrough")
 PASSTHROUGH_SRCS = ("bf16", "fp8_block", "mxfp4", "mxfp8")
 WHEN_KINDS = ("always", "has_source_scale", "no_source_scale")
 EXPERT_MODES = ("none", "unpack")
@@ -350,9 +350,25 @@ def _resolve_transpose(name: str, shape: list, region: dict, cfg: dict) -> bool:
             "check recipe hidden_size or config.json "
             "text_config.hidden_size / hidden_size"
         )
+    # Compare against the shape as given (stored at planning time).
     if param_name(name) == "gate_up_proj":
         return hidden == shape[1]
     return hidden == shape[-1]
+
+
+# Packed sources store fewer columns (int4: 8 codes per i32, mxfp4/nvfp4: 2 per
+# byte). Planning sees stored shapes and must unfold them; the executor re-plans on
+# the already decoded shape and passes decoded_shape=True so nothing is unfolded twice.
+_PACKED_COL_FACTOR = {"int4": 8, "mxfp4": 2, "nvfp4": 2}
+
+
+def _logical_shape(shape: list, region: dict, decoded_shape: bool = False) -> list:
+    if decoded_shape:
+        return shape
+    factor = _PACKED_COL_FACTOR.get(effective_src(region), 1)
+    if factor == 1 or not shape:
+        return shape
+    return [*shape[:-1], shape[-1] * factor]
 
 
 def _scale_spec(out_base: str, cfg: dict):
@@ -368,7 +384,7 @@ def _scale_spec(out_base: str, cfg: dict):
 
 
 def compile_region_to_ops(name: str, shape: list, region: dict,
-                          cfg: dict) -> list:
+                          cfg: dict, decoded_shape: bool = False) -> list:
     dst = region.get("dst")
     expert_mode = region.get("expert_mode", "none")
 
@@ -399,7 +415,16 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
         return [("passthrough_quant", out_base, src, _scale_spec(out_base, cfg))]
 
     if expert_mode == "unpack":
-        transpose = _resolve_transpose(name, shape, region, cfg)
+        # The K gate and the transpose share one unfolded layout decision.
+        logical = _logical_shape(shape, region, decoded_shape)
+        transpose = _resolve_transpose(name, logical, region, cfg)
+        if dst == "NVFP4":
+            k = logical[2] if not transpose else logical[1]
+            if k % 16:
+                raise ValueError(
+                    f"region {region.get('name')!r}: dst=NVFP4 requires K divisible "
+                    f"by 16 after unpack/transpose, got K={k} for {name}"
+                )
         split_gate_up = region.get("split_gate_up", False)
         pn = param_name(name)
         mname = module_name(name)
@@ -416,13 +441,26 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
                             transpose, dst, _scale_spec(out_base, cfg)))
         return ops
 
+    if dst == "NVFP4":
+        if len(shape) not in (2, 3):
+            raise ValueError(
+                f"region {region.get('name')!r}: dst=NVFP4 requires 2D weights or "
+                f"3D fused experts, but {name} is {len(shape)}D (shape={list(shape)})"
+            )
+        k_logical = _logical_shape(shape, region, decoded_shape)[-1]
+        if k_logical % 16:
+            raise ValueError(
+                f"region {region.get('name')!r}: dst=NVFP4 requires K divisible by 16, "
+                f"got K={k_logical} for {name}"
+            )
     out_base = output_weight_name(name)
     if dst == "acext_int4":
         return [("quant_pack_acext", out_base, _scale_spec(out_base, cfg))]
     return [("quant", out_base, dst, _scale_spec(out_base, cfg))]
 
 
-def spec_plan_fn(name: str, shape: list, cfg: dict, weight_map=None) -> Plan:
+def spec_plan_fn(name: str, shape: list, cfg: dict, weight_map=None,
+                 decoded_shape: bool = False) -> Plan:
     if "." not in name:
         return Plan([("copy", name)], tag="TOP")
 
@@ -432,7 +470,7 @@ def spec_plan_fn(name: str, shape: list, cfg: dict, weight_map=None) -> Plan:
     if region is None:
         return Plan([("copy", name)], tag="COPY", meta=meta)
 
-    ops = compile_region_to_ops(name, shape, region, cfg)
+    ops = compile_region_to_ops(name, shape, region, cfg, decoded_shape)
     if is_passthrough(region) and effective_src(region) != "bf16" and weight_map is not None:
         if find_scale_name(name, weight_map, kind=SRC_KIND[effective_src(region)]) is None:
             raise ValueError(
