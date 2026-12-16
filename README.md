@@ -14,7 +14,7 @@ Pre-quantized model weights are available on [ModelScope (T-HEAD)](https://model
 | BF16 / MXFP4 / INT4 | FP8_BLOCK | Weight: FP8, static, Per-Block (128×128)<br>Activation: FP8, dynamic, Per-Group (128) |
 | BF16 / FP8_BLOCK / MXFP4 / INT4 | FP8_CHANNEL | Weight: FP8, static, Per-Channel<br>Activation: FP8, dynamic, Per-Token |
 | BF16 / FP8_BLOCK / INT4 / NVFP4 | MXFP4 | Weight: OCP MXFP4, static<br>Activation: OCP MXFP4, dynamic |
-| BF16 / FP8_BLOCK / MXFP4 / NVFP4 / INT4 | NVFP4 | Weight: NVFP4, static, Per-Group (16)<br>Activation: NVFP4, dynamic, Per-Group (16) |
+| BF16 / FP8_BLOCK / MXFP4 / NVFP4 / INT4 | NVFP4 (recipe only: `dst: NVFP4`, not `--output-format`) | Weight: NVFP4, static, Per-Group (16)<br>Activation: NVFP4, dynamic, Per-Group (16) |
 | FP8_BLOCK / MXFP4 / INT4 / NVFP4 | BF16 | Dequantized to BF16 |
 
 ## Installation

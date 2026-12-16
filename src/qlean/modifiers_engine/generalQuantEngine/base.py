@@ -139,7 +139,9 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
         nvfp4_regions = [r.get("name") for r in self.regions if r.get("dst") == "NVFP4"]
         if nvfp4_regions and self._sglang_wa_enabled():
             raise ValueError(
-                f"sglang_wa is not supported with NVFP4 regions {nvfp4_regions}"
+                f"sglang_wa is not supported with NVFP4 regions {nvfp4_regions} "
+                f"(sglang_wa={self.sglang_wa!r}; 'auto' enables it for an MXFP4 "
+                "destination or MXFP4 passthrough). Set sglang_wa: false"
             )
         self.initialized_ = True
 
