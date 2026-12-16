@@ -89,6 +89,7 @@ jobs:
           job_suffix: cpu
           timeout_minutes: '60'
           extra_env: "QLEAN_CPU_PYTHON=${{ vars.QLEAN_CPU_PYTHON }},QLEAN_REPORT_ROOT=${{ vars.QLEAN_REPORT_ROOT }},QLEAN_RUN_KEY=${{ github.run_id }}-${{ github.run_attempt }}"
+          host_volumes: "${{ vars.QLEAN_REPORT_RUNNER_ROOT }}:${{ vars.QLEAN_REPORT_ROOT }}:rw"
           nnodes: '0'
           nproc_per_node: '1'
           node_selector: 'board-type=ZW-810E'
@@ -180,6 +181,7 @@ jobs:
           job_suffix: single
           timeout_minutes: '60'
           extra_env: "QLEAN_PPU_PYTHON=${{ vars.QLEAN_PPU_PYTHON }},QLEAN_REPORT_ROOT=${{ vars.QLEAN_REPORT_ROOT }},QLEAN_RUN_KEY=${{ github.run_id }}-${{ github.run_attempt }}"
+          host_volumes: "${{ vars.QLEAN_REPORT_RUNNER_ROOT }}:${{ vars.QLEAN_REPORT_ROOT }}:rw"
           nnodes: '0'
           nproc_per_node: '1'
           node_selector: 'board-type=ZW-810E'
@@ -204,6 +206,7 @@ jobs:
           job_suffix: dual
           timeout_minutes: '60'
           extra_env: "QLEAN_PPU_PYTHON=${{ vars.QLEAN_PPU_PYTHON }},QLEAN_REPORT_ROOT=${{ vars.QLEAN_REPORT_ROOT }},QLEAN_RUN_KEY=${{ github.run_id }}-${{ github.run_attempt }}"
+          host_volumes: "${{ vars.QLEAN_REPORT_RUNNER_ROOT }}:${{ vars.QLEAN_REPORT_ROOT }}:rw"
           nnodes: '0'
           nproc_per_node: '2'
           node_selector: 'board-type=ZW-810E'
@@ -287,6 +290,7 @@ jobs:
           job_suffix: gptq
           timeout_minutes: '60'
           extra_env: "QLEAN_PPU_PYTHON=${{ vars.QLEAN_PPU_PYTHON }},QLEAN_REPORT_ROOT=${{ vars.QLEAN_REPORT_ROOT }},QLEAN_RUN_KEY=${{ github.run_id }}-${{ github.run_attempt }}"
+          host_volumes: "${{ vars.QLEAN_REPORT_RUNNER_ROOT }}:${{ vars.QLEAN_REPORT_ROOT }}:rw"
           nnodes: '0'
           nproc_per_node: '1'
           node_selector: 'board-type=ZW-810E'
