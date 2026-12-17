@@ -33,7 +33,7 @@ The directory is created when the first shard is processed and the summary files
 
 ## Coverage
 
-Verified: 2D `W8A8`, `FP8_DYNAMIC` and `MXFP4` operations.
+Verified: 2D `W8A8`, `FP8_DYNAMIC`, `MXFP4`; 2D and 3D `NVFP4`.
 
 Other schemes and unsupported dimensions are recorded as `skipped_scheme` or `skipped_<N>d`.
 

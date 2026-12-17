@@ -156,6 +156,204 @@ def test_passthrough_rejects_incomplete_contract(fault):
                    src_name=None if fault == "src_name" else "x.weight")
 
 
+def test_nvfp4_quant_emits_four_tensor_layout():
+    import torch
+    from qlean.modifiers_engine._runtime.plan import execute_op, op_output_names
+
+    weight = torch.arange(64 * 64, dtype=torch.float32).reshape(64, 64) - 2048.0
+    op = ("quant", "x.weight", "NVFP4")
+    produced = execute_op(op, weight, {})
+    assert [key for key, _ in produced] == op_output_names(op) == [
+        "x.weight_packed", "x.weight_scale", "x.weight_global_scale",
+        "x.input_global_scale"]
+    packed, local, global_scale, input_global = [value for _, value in produced]
+    assert (packed.dtype, tuple(packed.shape)) == (torch.uint8, (64, 32))
+    assert (local.dtype, tuple(local.shape)) == (torch.float8_e4m3fn, (64, 4))
+    assert global_scale.dtype == torch.float32 and global_scale.numel() == 1
+    torch.testing.assert_close(global_scale, torch.tensor([2688.0 / 2048.0]), rtol=0, atol=0)
+    # Data-free activation global scale: neutral divisor, local scales stay runtime.
+    assert input_global.dtype == torch.float32 and input_global.numel() == 1
+    torch.testing.assert_close(input_global, torch.ones(1), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("out_base, expected", [
+    ("x.weight", "x.input_global_scale"),
+    ("model.layers.0.mlp.down_proj.weight", "model.layers.0.mlp.down_proj.input_global_scale"),
+    ("x.gate_up_proj", "x.input_global_scale"),
+])
+def test_nvfp4_input_global_scale_is_module_level(out_base, expected):
+    from qlean.modifiers_engine._runtime.plan import op_output_names
+
+    assert op_output_names(("quant", out_base, "NVFP4"))[-1] == expected
+
+
+def test_nvfp4_expert_unpack_emits_per_expert_input_global_scale():
+    import torch
+    from qlean.modifiers_engine._runtime.plan import execute_op, op_output_names
+
+    weight = torch.ones((2, 4, 64), dtype=torch.float32)
+    op = ("expert_quant", "x.0.w1.weight", 0, "full", False, "NVFP4")
+    produced = dict(execute_op(op, weight, {}))
+    assert produced["x.0.w1.input_global_scale"].tolist() == [1.0]
+    assert op_output_names(op)[-1] == "x.0.w1.input_global_scale"
+
+
+def test_nvfp4_3d_fused_quant_matches_per_expert_2d():
+    import torch
+    from qlean.modifiers.utils import weight_quant
+    from qlean.utils.nvfp4_quant import nvfp4_weight_quant
+
+    torch.manual_seed(0)
+    weight = torch.randn(3, 8, 64, dtype=torch.float32) * 3
+    packed, local, global_scale = weight_quant(weight, "NVFP4")
+    assert packed.shape == (3, 8, 32) and local.shape == (3, 8, 4)
+    assert global_scale.shape == (3, 1)
+    for e in range(3):
+        p, s, g = nvfp4_weight_quant(weight[e])
+        torch.testing.assert_close(packed[e], p, rtol=0, atol=0)
+        torch.testing.assert_close(local[e], s, rtol=0, atol=0)
+        torch.testing.assert_close(global_scale[e], g, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("overrides, match", [
+    ({"scale_naming": "dot"}, "scale_naming=underscore"),
+    ({"sglang_wa": True}, "sglang_wa is not supported with NVFP4"),
+])
+def test_nvfp4_region_rejects_incompatible_settings(overrides, match):
+    from qlean.modifiers_engine.generalQuantEngine.base import GeneralQuantEngineModifier
+
+    modifier = GeneralQuantEngineModifier(
+        regions=[{"name": "weights", "match": "x.weight", "dst": "NVFP4"},
+                 {"name": "fallback", "match": "*"}],
+        primary_scheme="NVFP4", **overrides)
+    with pytest.raises(ValueError, match=match):
+        modifier.on_initialize(None)
+
+
+def test_nvfp4_accepts_3d_fused_and_rejects_misaligned():
+    from qlean.modifiers_engine._runtime.region_router import compile_region_to_ops
+
+    region = {"name": "experts", "dst": "NVFP4"}
+    assert compile_region_to_ops("m.experts.w1", [4, 64, 64], region, {}) == [
+        ("quant", "m.experts.w1", "NVFP4", None)]
+    with pytest.raises(ValueError, match="2D weights or 3D fused experts"):
+        compile_region_to_ops("m.experts.w1", [2, 4, 64, 64], region, {})
+    with pytest.raises(ValueError, match="divisible by 16"):
+        compile_region_to_ops("m.proj.weight", [64, 72], region, {})
+    assert compile_region_to_ops("m.proj.weight", [64, 128], region, {}) == [
+        ("quant", "m.proj.weight", "NVFP4", None)]
+
+
+@pytest.mark.parametrize("src, packed_cols, aligned", [
+    ("mxfp4", 8, True),   # logical K = 16
+    ("nvfp4", 8, True),
+    ("int4", 2, True),    # logical K = 16
+    ("mxfp4", 4, False),  # logical K = 8
+    ("int4", 1, False),
+])
+def test_nvfp4_alignment_uses_logical_k_for_packed_sources(src, packed_cols, aligned):
+    from qlean.modifiers_engine._runtime.region_router import compile_region_to_ops
+
+    region = {"name": "packed", "match": "*.weight_packed", "src": src, "dst": "NVFP4"}
+    if aligned:
+        assert compile_region_to_ops("x.weight_packed", [128, packed_cols], region, {}) == [
+            ("quant", "x.weight", "NVFP4", None)]
+    else:
+        with pytest.raises(ValueError, match="divisible by 16"):
+            compile_region_to_ops("x.weight_packed", [128, packed_cols], region, {})
+
+
+def test_nvfp4_unpack_transpose_uses_executor_shape():
+    from qlean.modifiers_engine._runtime.plan import op_output_names
+    from qlean.modifiers_engine._runtime.region_router import compile_region_to_ops
+
+    # Planning sees the stored MXFP4 shape [2, 128, 64]; the executor re-plans on
+    # the dequantized [2, 128, 128] and declares it decoded, where hidden matches N
+    # and the transpose must be applied.
+    region = {"name": "experts", "match": "x.down_proj", "src": "mxfp4",
+              "dst": "NVFP4", "expert_mode": "unpack"}
+    cfg = {"hidden_size": 128}
+    planned = compile_region_to_ops("x.down_proj", [2, 128, 64], region, cfg)
+    executed = compile_region_to_ops("x.down_proj", [2, 128, 128], region, cfg,
+                                     decoded_shape=True)
+    experts = [op for op in executed if op[0] == "expert_quant"]
+    assert len(experts) == 2 and all(op[4] is True for op in experts)
+    # Planning only derives output keys, which do not depend on the transpose.
+    assert [op_output_names(op) for op in planned] == [op_output_names(op) for op in executed]
+
+    # hidden 100 matches neither the stored K (64) nor the decoded K (128), so
+    # both phases agree and the K%16 gate sees the decoded K=128.
+    cfg = {"hidden_size": 100}
+    for shape, decoded in (([2, 100, 64], False), ([2, 100, 128], True)):
+        ops = compile_region_to_ops("x.down_proj", shape, region, cfg, decoded)
+        experts = [op for op in ops if op[0] == "expert_quant"]
+        assert len(experts) == 2 and all(op[4] is False for op in experts)
+
+    # Stored K (64) equals hidden but the decoded K (128) does not: planning must
+    # not reject on the stored-shape transpose dimension N=100.
+    cfg = {"hidden_size": 64}
+    planned = compile_region_to_ops("x.down_proj", [2, 100, 64], region, cfg)
+    executed = compile_region_to_ops("x.down_proj", [2, 100, 128], region, cfg,
+                                     decoded_shape=True)
+    assert [op_output_names(op) for op in planned] == [op_output_names(op) for op in executed]
+    experts = [op for op in executed if op[0] == "expert_quant"]
+    assert len(experts) == 2 and all(op[4] is False for op in experts)
+
+
+def test_nvfp4_unpack_gate_does_not_unfold_decoded_shape_twice():
+    from qlean.modifiers_engine._runtime.region_router import compile_region_to_ops
+
+    # Stored [2, 100, 32] decodes to [2, 100, 64]. Unfolding the decoded shape
+    # again would give K=128 == hidden, flip the transpose and reject on N=100.
+    region = {"name": "experts", "match": "x.down_proj", "src": "mxfp4",
+              "dst": "NVFP4", "expert_mode": "unpack"}
+    cfg = {"hidden_size": 128}
+    planned = compile_region_to_ops("x.down_proj", [2, 100, 32], region, cfg)
+    executed = compile_region_to_ops("x.down_proj", [2, 100, 64], region, cfg,
+                                     decoded_shape=True)
+    assert planned == executed
+    assert all(op[4] is False for op in executed)
+    with pytest.raises(ValueError, match="divisible by 16"):
+        compile_region_to_ops("x.down_proj", [2, 100, 64], region, cfg)
+
+
+def test_nvfp4_2d_gate_uses_the_declared_shape_phase():
+    from qlean.modifiers_engine._runtime.region_router import compile_region_to_ops
+
+    region = {"name": "packed", "match": "*.weight_packed", "src": "mxfp4", "dst": "NVFP4"}
+    # Stored K=24 unfolds to the aligned 48 at planning; the decoded 48 must pass
+    # as-is instead of being unfolded to 96.
+    assert compile_region_to_ops("x.weight_packed", [128, 24], region, {}) == [
+        ("quant", "x.weight", "NVFP4", None)]
+    assert compile_region_to_ops("x.weight", [128, 48], region, {},
+                                decoded_shape=True) == [("quant", "x.weight", "NVFP4", None)]
+    with pytest.raises(ValueError, match="divisible by 16"):
+        compile_region_to_ops("x.weight", [128, 40], region, {}, decoded_shape=True)
+
+
+_RECORDED_PLANS = []
+
+
+def _record_plan_fn(name, shape, cfg, weight_map=None, decoded_shape=False):
+    _RECORDED_PLANS.append((name, list(shape), decoded_shape))
+    return [("copy", name)]
+
+
+def test_execution_phase_declares_shapes_as_decoded():
+    import torch
+    from qlean.modifiers_engine._runtime.plan import make_hooks
+
+    _RECORDED_PLANS.clear()
+    process_tensor, expected_output_keys = make_hooks(_record_plan_fn)
+    ctx = SimpleNamespace(weight_map={}, transform_cfg={})
+    process_tensor(ctx, "a.safetensors", "x.weight_packed",
+                   torch.zeros((2, 4), dtype=torch.uint8))
+    assert _RECORDED_PLANS == [("x.weight_packed", [2, 4], True)]
+    assert expected_output_keys({"x.weight_packed": {"shape": [2, 4]}}, {}) == [
+        "x.weight_packed"]
+    assert _RECORDED_PLANS[-1] == ("x.weight_packed", [2, 4], False)
+
+
 @pytest.mark.parametrize("kind", ["copy", "cast", "quant", "expert_quant",
                                  "quant_pack_acext", "quant_int4_groupwise", "passthrough_quant"])
 def test_all_op_types_emit_predicted_keys(kind):
