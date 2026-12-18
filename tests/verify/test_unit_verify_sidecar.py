@@ -135,10 +135,12 @@ def test_nonfinite_scale_records_violation_and_failed_summary(verify_case, caplo
 
 @pytest.mark.parametrize("scheme", ["FP8_DYNAMIC", "MXFP4"])
 @pytest.mark.parametrize("damaged", [False, True], ids=["valid", "damaged-scale"])
-def test_extended_formats_detect_scale_damage(verify_case, scheme, damaged):
+@pytest.mark.parametrize("scale_search", ["absmax", "mse"])
+def test_extended_formats_verify_scale_status(verify_case, scheme, damaged, scale_search):
     import torch
 
     case = verify_case
+    case.ctx.transform_cfg["scale_search"] = scale_search
     maximum = 448 if scheme == "FP8_DYNAMIC" else 6
     case.weight = torch.zeros((2, 32), dtype=torch.float32)
     case.weight[:, 0] = torch.tensor([maximum, -2 * maximum], dtype=torch.float32)
@@ -162,11 +164,16 @@ def test_extended_formats_detect_scale_damage(verify_case, scheme, damaged):
 
     row, = _rows(case)
     ratio = (28 if scheme == "FP8_DYNAMIC" else 6) if damaged else 0
+    skipped = scheme == "FP8_DYNAMIC" and damaged and scale_search == "mse"
     assert row == {
         "tensor_name": "x.weight", "out_name": "x.weight", "op_kind": "quant",
         "scheme": scheme, "quant_mode": "fp8" if scheme == "FP8_DYNAMIC" else "mxfp4",
-        "numel": "64", "violations": "2" if damaged else "0", "boundary": "0",
-        "max_over_ratio": str(ratio), "status": "violation" if damaged else "ok", "detail": "",
+        "numel": "64",
+        "violations": "-1" if skipped else "2" if damaged else "0",
+        "boundary": "-1" if skipped else "0",
+        "max_over_ratio": "-1" if skipped else str(ratio),
+        "status": "skipped_fp8_nonabsmax" if skipped else "violation" if damaged else "ok",
+        "detail": "",
     }
     assert case.ctx.stats == {"verify_rows": 1}
     for actual, expected in zip((case.weight, raw, scale), before):

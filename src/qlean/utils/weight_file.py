@@ -28,27 +28,35 @@ def is_weights_file(file_name: str) -> bool:
     return any(file_name.endswith(suffix) for suffix in weights_files)
 
 
-def get_checkpoint_files(model_stub: str | os.PathLike) -> List[str]:
+def get_checkpoint_files(model_stub: str | os.PathLike,
+                         recursive: bool = True) -> List[str]:
     """Return (relative name, resolved path) pairs for local or Hub files.
 
     Existing paths are treated as local directories; others are treated as Hub IDs.
     The returned list is not filtered to weight files.
     """
     if os.path.exists(model_stub):
-        file_paths = walk_file_paths(model_stub, ignore=".cache")
+        file_paths = walk_file_paths(model_stub, ignore=".cache", recursive=recursive)
     else:
         file_paths = list_repo_files(model_stub)
 
     return [(file_path, cached_file(model_stub, file_path)) for file_path in file_paths]
 
 
-def walk_file_paths(root_dir: str, ignore: str | None = None) -> List[str]:
-    """List immediate file names, excluding names with the optional ignore prefix."""
+def walk_file_paths(root_dir: str, ignore: str | None = None,
+                    recursive: bool = True) -> List[str]:
+    """List local files, optionally recursing without following directory symlinks."""
+    if not recursive:
+        return sorted(
+            filename for filename in os.listdir(root_dir)
+            if os.path.isfile(os.path.join(root_dir, filename))
+            and not (ignore and filename.startswith(ignore))
+        )
     all_files = []
-    for filename in os.listdir(root_dir):
-        filepath = os.path.join(root_dir, filename)
-        if os.path.isfile(filepath):
-            rel_path = filename
+    for root, dirs, filenames in os.walk(root_dir, followlinks=False):
+        dirs[:] = [name for name in dirs if not (ignore and name.startswith(ignore))]
+        for filename in filenames:
+            rel_path = os.path.relpath(os.path.join(root, filename), root_dir)
             if not (ignore and rel_path.startswith(ignore)):
                 all_files.append(rel_path)
-    return all_files
+    return sorted(all_files)

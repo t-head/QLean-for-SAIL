@@ -96,3 +96,53 @@ def test_module_callbacks_and_plain_configuration_are_pickleable(tmp_path):
         assert getattr(restored, field) is _unused_callback
     assert restored.dequant_map["*.weight"] is _unused_callback
     assert restored.transform_cfg == spec.transform_cfg
+
+
+@pytest.mark.parametrize("link_kind", ["directory", "file"])
+def test_output_shard_symlink_cannot_escape_save_path(tmp_path, link_kind):
+    from qlean.modifiers_engine._runtime import engine
+
+    source = tmp_path / "source"
+    nested = source / "nested"
+    nested.mkdir(parents=True)
+    sentinel = nested / "weights.safetensors"
+    sentinel.write_bytes(b"source-must-not-change")
+    output = tmp_path / "output"
+    output.mkdir()
+    if link_kind == "directory":
+        (output / "nested").symlink_to(nested, target_is_directory=True)
+    else:
+        (output / "nested").mkdir()
+        (output / "nested" / "weights.safetensors").symlink_to(sentinel)
+    spec = engine.ShardRunSpec(
+        model_path=str(source), save_path=str(output),
+        source_files=[("nested/weights.safetensors", str(sentinel))], weight_map={},
+        process_tensor=_unused_callback, expected_output_keys=_unused_callback,
+        finalize=_unused_callback,
+    )
+
+    with pytest.raises(ValueError, match="resolves outside save_path"):
+        engine.ShardEngine().run(spec)
+    assert sentinel.read_bytes() == b"source-must-not-change"
+
+
+def test_cleanup_never_follows_output_symlinks(tmp_path):
+    from qlean.modifiers_engine._runtime import engine
+
+    source = tmp_path / "source"
+    source.mkdir()
+    sentinel = source / "weights.safetensors"
+    sentinel.write_bytes(b"source-must-not-change")
+    output = tmp_path / "output"
+    output.mkdir()
+    stale = output / "stale.safetensors"
+    stale.write_bytes(b"stale")
+    (output / "linked-source").symlink_to(source, target_is_directory=True)
+    (output / "qlean_verify").symlink_to(source, target_is_directory=True)
+
+    engine._clean_outputs(str(output))
+
+    assert sentinel.read_bytes() == b"source-must-not-change"
+    assert not stale.exists()
+    assert (output / "linked-source").is_symlink()
+    assert not (output / "qlean_verify").exists()

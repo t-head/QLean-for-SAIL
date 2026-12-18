@@ -8,6 +8,7 @@ import logging
 import os
 import struct
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 from qlean.modifiers_engine._runtime.scale_utils import find_scale_name
@@ -67,97 +68,198 @@ def _is_scale_key(name: str) -> bool:
     return any(name.endswith(s) for s in _SCALE_KEY_SUFFIXES)
 
 
-def inspect_source_regions(model_path: str, weight_map: dict,
-                           regions: list) -> dict:
+@dataclass
+class SourceLayout:
+    """Checkpoint-scoped tensor namespaces and their source shard ownership."""
+
+    checkpoint_maps: dict
+    shard_owners: dict
+    source_files: list
+    headers: dict
+
+
+def _index_shard_name(scope: str, file_name: str, index_path: Path) -> str:
+    path = Path(file_name)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"Unsafe shard path {file_name!r} in source index {index_path}")
+    relative = Path(scope) / path if scope else path
+    return relative.as_posix()
+
+
+def discover_source_layout(model_path: str) -> SourceLayout:
+    """Discover root and nested checkpoints without merging their tensor keys."""
+    source = Path(model_path)
+    source_files = []
+    checkpoint_dirs = {""}
+    for root, dirs, filenames in os.walk(source, followlinks=False):
+        root_path = Path(root)
+        dirs[:] = sorted(
+            name for name in dirs
+            if not name.startswith(".cache") and not (root_path / name).is_symlink()
+        )
+        relative_dir = root_path.relative_to(source)
+        scope = "" if relative_dir == Path(".") else relative_dir.as_posix()
+        if "config.json" in filenames:
+            checkpoint_dirs.add(scope)
+        for filename in filenames:
+            if filename.endswith(".safetensors"):
+                file_name = (relative_dir / filename).as_posix()
+                source_files.append((file_name, str(root_path / filename)))
+    source_files.sort()
+    if not source_files:
+        raise FileNotFoundError(f"No .safetensors files found in {model_path}")
+
+    checkpoint_maps = {scope: {} for scope in sorted(checkpoint_dirs)}
+    shard_owners = {}
+
+    def declare_index(scope: str) -> None:
+        directory = source / scope if scope else source
+        index_path = directory / "model.safetensors.index.json"
+        if not index_path.is_file():
+            return
+        for key, indexed_name in read_source_index(str(index_path)).items():
+            file_name = _index_shard_name(scope, indexed_name, index_path)
+            owner = shard_owners.get(file_name)
+            if owner is not None and owner != scope:
+                # The root index is declared first and explicitly owns this shard.
+                continue
+            local_name = indexed_name
+            previous = checkpoint_maps[scope].get(key)
+            if previous is not None and previous != local_name:
+                raise ValueError(
+                    f"[source inspect] Duplicate tensor {key!r} in shards "
+                    f"{previous!r} and {local_name!r} of checkpoint {scope!r}"
+                )
+            shard_owners[file_name] = scope
+            checkpoint_maps[scope][key] = local_name
+
+    declare_index("")
+    for scope in sorted(checkpoint_dirs - {""}):
+        declare_index(scope)
+
+    headers = {}
+    for file_name, resolved_path in source_files:
+        scope = shard_owners.get(file_name)
+        if scope is None:
+            candidates = [
+                candidate for candidate in checkpoint_dirs if candidate
+                and file_name.startswith(candidate + "/")
+            ]
+            scope = max(candidates, key=len) if candidates else ""
+            shard_owners[file_name] = scope
+        local_name = (
+            file_name[len(scope) + 1:] if scope else file_name
+        )
+        header = _read_safetensors_header(resolved_path)
+        headers[file_name] = header
+        weight_map = checkpoint_maps[scope]
+        for key in header:
+            previous = weight_map.get(key)
+            if previous is not None and previous != local_name:
+                raise ValueError(
+                    f"[source inspect] Duplicate tensor {key!r} in shards "
+                    f"{previous!r} and {local_name!r} of checkpoint {scope!r}"
+                )
+            weight_map[key] = local_name
+
+    return SourceLayout(checkpoint_maps, shard_owners, source_files, headers)
+
+
+def inspect_source_regions(model_path: str, weight_map: dict, regions: list,
+                           *, checkpoint_maps: dict = None,
+                           headers: dict = None) -> dict:
     stats = {}
     problems = []
     # Raw hits ignore routing order and when; attributed hits count the winning pattern.
     raw = Counter()
     attributed = Counter()
 
-    shard_names = set(weight_map.values())
-    for file_name in sorted(shard_names):
-        path = os.path.join(model_path, file_name)
-        if not os.path.exists(path):
-            raise FileNotFoundError(
-                f"[source inspect] Shard referenced by weight_map does not exist: {path}"
-            )
-    shard_names.update(path.name for path in Path(model_path).glob("*.safetensors"))
-    headers = {}
-    tensor_files = {}
-    for file_name in sorted(shard_names):
-        headers[file_name] = _read_safetensors_header(os.path.join(model_path, file_name))
-        for key in headers[file_name]:
-            if key in tensor_files:
-                raise ValueError(
-                    f"[source inspect] Duplicate tensor {key!r} in shards "
-                    f"{tensor_files[key]!r} and {file_name!r}"
+    if checkpoint_maps is None:
+        layout = discover_source_layout(model_path)
+        checkpoint_maps = dict(layout.checkpoint_maps)
+        root_map = checkpoint_maps.get("", {})
+        for key, file_name in root_map.items():
+            weight_map.setdefault(key, file_name)
+        checkpoint_maps[""] = weight_map
+        headers = layout.headers
+    headers = headers or {}
+
+    for scope, scoped_map in checkpoint_maps.items():
+        scoped_headers = {}
+        for key, file_name in scoped_map.items():
+            relative_name = f"{scope}/{file_name}" if scope else file_name
+            path = os.path.join(model_path, relative_name)
+            if not os.path.exists(path):
+                raise FileNotFoundError(
+                    f"[source inspect] Shard referenced by weight_map does not exist: {path}"
                 )
-            tensor_files[key] = file_name
+            if relative_name not in headers:
+                headers[relative_name] = _read_safetensors_header(path)
+            scoped_headers[file_name] = headers[relative_name]
 
-    for key, file_name in weight_map.items():
-        if "." not in key or _is_scale_key(key):
-            continue
-        info = headers[file_name].get(key)
-        if info is None:
-            problems.append(f"{key}: not found in shard {file_name}'s header")
-            continue
-        shape = info.get("shape", [])
+        for key, file_name in scoped_map.items():
+            if "." not in key or _is_scale_key(key):
+                continue
+            info = scoped_headers[file_name].get(key)
+            if info is None:
+                problems.append(f"{key}: not found in shard {file_name}'s header")
+                continue
+            shape = info.get("shape", [])
 
-        hits = {}
-        for r in regions:
-            patterns = match_patterns(key, r)
-            if patterns:
-                hits[r["name"]] = patterns
-                for p in patterns:
-                    raw[(r["name"], p)] += 1
+            hits = {}
+            for r in regions:
+                patterns = match_patterns(key, r)
+                if patterns:
+                    hits[r["name"]] = patterns
+                    for p in patterns:
+                        raw[(r["name"], p)] += 1
 
-        region = match_region(key, shape, weight_map, regions)
-        src = effective_src(region) if region is not None else "bf16"
-        dst = region.get("dst") if region is not None else None
-        rname = region["name"] if region is not None else "(no region matched)"
-        if region is not None:
-            attributed[(rname, hits[rname][0])] += 1
+            region = match_region(key, shape, scoped_map, regions)
+            src = effective_src(region) if region is not None else "bf16"
+            dst = region.get("dst") if region is not None else None
+            rname = region["name"] if region is not None else "(no region matched)"
+            if region is not None:
+                attributed[(rname, hits[rname][0])] += 1
 
-        st = stats.setdefault(
-            rname, {"src": src, "dst": dst, "count": 0, "dtypes": Counter(),
-                    "quant": 0, "scale_ok": 0})
-        st["count"] += 1
-        dtype = info.get("dtype", "?")
-        st["dtypes"][dtype] += 1
+            st = stats.setdefault(
+                rname, {"src": src, "dst": dst, "count": 0, "dtypes": Counter(),
+                        "quant": 0, "scale_ok": 0})
+            st["count"] += 1
+            dtype = info.get("dtype", "?")
+            st["dtypes"][dtype] += 1
 
-        if dtype not in _QUANT_DTYPES:
-            continue
-        st["quant"] += 1
-        if src == "bf16":
-            problems.append(
-                f"{key}: quantized dtype {dtype} falls into src=bf16 region {rname!r}"
-                f" (for mixed checkpoints, declare region src for this region)"
-            )
-            continue
-        expect = _SRC_EXPECT_DTYPE.get(src)
-        if expect is not None and dtype not in expect:
-            problems.append(
-                f"{key}: declares src={src} but received quantized dtype {dtype}"
-                f" (missing or incorrect region src declaration?)"
-            )
-            continue
-        scale_name = find_scale_name(key, weight_map, kind=SRC_KIND[src])
-        if scale_name is None:
-            problems.append(
-                f"{key}: dtype {dtype} + src={src} but the scale name cannot be resolved"
-                f" (source index is incomplete or scale naming is not covered by {src} rules)"
-            )
-        else:
-            st["scale_ok"] += 1
-            if src in ("mxfp4", "mxfp8"):
-                scale_info = headers[weight_map[scale_name]].get(scale_name, {})
-                scale_dtype = scale_info.get("dtype", "?")
-                if scale_dtype not in ("I8", "U8", "F8_E8M0"):
-                    problems.append(
-                        f"{key}: src={src} requires e8m0 scale bytes, "
-                        f"but {scale_name} has dtype {scale_dtype}"
-                    )
+            if dtype not in _QUANT_DTYPES:
+                continue
+            st["quant"] += 1
+            if src == "bf16":
+                problems.append(
+                    f"{key}: quantized dtype {dtype} falls into src=bf16 region {rname!r}"
+                    f" (for mixed checkpoints, declare region src for this region)"
+                )
+                continue
+            expect = _SRC_EXPECT_DTYPE.get(src)
+            if expect is not None and dtype not in expect:
+                problems.append(
+                    f"{key}: declares src={src} but received quantized dtype {dtype}"
+                    f" (missing or incorrect region src declaration?)"
+                )
+                continue
+            scale_name = find_scale_name(key, scoped_map, kind=SRC_KIND[src])
+            if scale_name is None:
+                problems.append(
+                    f"{key}: dtype {dtype} + src={src} but the scale name cannot be resolved"
+                    f" (source index is incomplete or scale naming is not covered by {src} rules)"
+                )
+            else:
+                st["scale_ok"] += 1
+                if src in ("mxfp4", "mxfp8"):
+                    scale_info = scoped_headers[scoped_map[scale_name]].get(scale_name, {})
+                    scale_dtype = scale_info.get("dtype", "?")
+                    if scale_dtype not in ("I8", "U8", "F8_E8M0"):
+                        problems.append(
+                            f"{key}: src={src} requires e8m0 scale bytes, "
+                            f"but {scale_name} has dtype {scale_dtype}"
+                        )
 
     passthrough_names = {r["name"] for r in regions if is_passthrough(r)}
 

@@ -1,0 +1,89 @@
+# MiniMax-M3.1-Flash: keep layers 0-2 and 58-59 in BF16.
+# Requantize the remaining attention, experts, and dspark MLP to FP8 with MSE-direct.
+quant_stage:
+  quantization_modifiers:
+    GeneralQuantEngineModifier:
+      num_gpus: 0
+      resume: true
+      force_rerun: false
+
+      config_writer: compressed_tensors
+      primary_scheme: FP8_DYNAMIC
+      sglang_wa: false
+      dequant_dtype: fp32
+      nvfp4_group_size: 16
+      verify: bound
+
+      scale_search: mse
+      fp8_mse_divisor_min: 240.0
+      fp8_mse_divisor_max: 448.0
+      fp8_mse_divisor_step: 8.0
+
+      regions:
+        - name: ignore
+          match:
+            - "*lm_head*"
+            - "*embed_tokens*"
+            - "*norm.*"
+            - "*block_sparse_moe.gate.*"
+            - "*e_score_correction_bias"
+            - "*multi_modal_projector.*"
+            - "*patch_merge_mlp.*"
+            - "vision_tower.*"
+
+        - name: head_layers_bf16
+          match:
+            - "*layers.0.self_attn.*.weight"
+            - "*layers.1.self_attn.*.weight"
+            - "*layers.2.self_attn.*.weight"
+            - "*layers.0.mlp.*.weight"
+            - "*layers.1.mlp.*.weight"
+            - "*layers.2.mlp.*.weight"
+          src: MXFP8
+          dst: bf16
+
+        - name: tail_layers_bf16
+          match:
+            - "*layers.58.self_attn.*.weight"
+            - "*layers.59.self_attn.*.weight"
+            - "*layers.58.block_sparse_moe.shared_experts.*.weight"
+            - "*layers.59.block_sparse_moe.shared_experts.*.weight"
+          src: MXFP8
+          dst: bf16
+
+        - name: tail_experts_bf16
+          match:
+            - "*layers.58.block_sparse_moe.experts.*.w1.weight_packed"
+            - "*layers.58.block_sparse_moe.experts.*.w2.weight_packed"
+            - "*layers.58.block_sparse_moe.experts.*.w3.weight_packed"
+            - "*layers.59.block_sparse_moe.experts.*.w1.weight_packed"
+            - "*layers.59.block_sparse_moe.experts.*.w2.weight_packed"
+            - "*layers.59.block_sparse_moe.experts.*.w3.weight_packed"
+          src: NVFP4
+          dst: bf16
+
+        - name: experts
+          match:
+            - "*.block_sparse_moe.experts.*.w1.weight_packed"
+            - "*.block_sparse_moe.experts.*.w2.weight_packed"
+            - "*.block_sparse_moe.experts.*.w3.weight_packed"
+          src: NVFP4
+          dst: FP8_DYNAMIC
+
+        - name: shared_experts
+          match: "*block_sparse_moe.shared_experts.*.weight"
+          src: MXFP8
+          dst: FP8_DYNAMIC
+
+        - name: attn
+          match: "*.self_attn.*.weight"
+          src: MXFP8
+          dst: FP8_DYNAMIC
+
+        - name: dense_mlp
+          match: "*.mlp.*.weight"
+          src: MXFP8
+          dst: FP8_DYNAMIC
+
+        - name: fallback
+          match: "*"
