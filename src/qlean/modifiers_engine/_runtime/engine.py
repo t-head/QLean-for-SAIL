@@ -14,7 +14,6 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
-from glob import glob
 from threading import Thread
 from typing import Callable, Optional
 
@@ -144,6 +143,8 @@ class ShardRunSpec:
     # Row-independent streaming is bit-exact, so it does not affect fingerprints.
     stream_map: Optional[dict] = field(default=None)
     lazy_input: Optional[Callable] = None
+    checkpoint_maps: Optional[dict] = None
+    shard_owners: Optional[dict] = None
 
     def __post_init__(self):
         for fname in ("dequant_map", "stream_map"):
@@ -185,6 +186,40 @@ class ShardRunSpec:
             }
 
 
+def _shard_scope(spec: ShardRunSpec, file_name: str) -> str:
+    if spec.shard_owners is None:
+        return ""
+    return spec.shard_owners.get(file_name, "")
+
+
+def _shard_weight_map(spec: ShardRunSpec, file_name: str) -> dict:
+    if spec.checkpoint_maps is None:
+        return spec.weight_map
+    return spec.checkpoint_maps[_shard_scope(spec, file_name)]
+
+
+def _scope_local_name(file_name: str, scope: str) -> str:
+    return file_name[len(scope) + 1:] if scope else file_name
+
+
+def _safe_output_path(save_path: str, file_name: str) -> str:
+    if os.path.isabs(file_name) or ".." in file_name.replace("\\", "/").split("/"):
+        raise ValueError(f"Unsafe output relative path: {file_name!r}")
+    root = os.path.realpath(save_path)
+    output = os.path.join(save_path, file_name)
+    resolved = os.path.realpath(output)
+    try:
+        inside = os.path.commonpath([root, resolved]) == root
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError(
+            f"Output path {output!r} resolves outside save_path {root!r}; "
+            "refusing to follow a symlink during weight export"
+        )
+    return output
+
+
 class ShardEngine:
     def run(self, spec: ShardRunSpec) -> dict:
         src_real = os.path.realpath(spec.model_path)
@@ -205,6 +240,9 @@ class ShardEngine:
                 f"model_path ({src_real}) is inside save_path ({dst_real}). "
                 f"Refusing to run because _clean_outputs could delete source weights."
             )
+
+        for file_name, _ in spec.source_files:
+            _safe_output_path(spec.save_path, file_name)
 
         preflight(spec.source_files, spec.max_shard_bytes_warn)
 
@@ -269,16 +307,33 @@ class ShardEngine:
 
         results = _dispatch(spec, groups, n_gpus)
 
-        weight_map: dict = {}
+        checkpoint_weight_maps: dict = {}
         stats: dict = {}
         for res in results:
-            weight_map.update(res["weight_map"])
+            result_maps = res.get("checkpoint_weight_maps", {"": res["weight_map"]})
+            for scope, fragment in result_maps.items():
+                checkpoint_weight_maps.setdefault(scope, {}).update(fragment)
             merge_stats(stats, res["stats"])
 
-        index_file = os.path.join(spec.save_path, "model.safetensors.index.json")
-        with open(index_file, "w", encoding="utf-8") as f:
-            json.dump({"metadata": {}, "weight_map": weight_map}, f, indent=2)
-        logger.info(f"Index written to {index_file} ({len(weight_map)} entries)")
+        for scope, weight_map in sorted(checkpoint_weight_maps.items()):
+            relative_index = _scope_local_name(
+                f"{scope}/model.safetensors.index.json" if scope
+                else "model.safetensors.index.json", scope,
+            )
+            index_file = _safe_output_path(
+                spec.save_path,
+                f"{scope}/{relative_index}" if scope else relative_index,
+            )
+            os.makedirs(os.path.dirname(index_file), exist_ok=True)
+            index_file = _safe_output_path(
+                spec.save_path,
+                f"{scope}/{relative_index}" if scope else relative_index,
+            )
+            with open(index_file, "w", encoding="utf-8") as f:
+                json.dump({"metadata": {}, "weight_map": weight_map}, f, indent=2)
+            logger.info(
+                f"Index written to {index_file} ({len(weight_map)} entries)"
+            )
 
         spec.finalize(spec.save_path, stats, spec.transform_cfg)
 
@@ -453,6 +508,7 @@ def _process_shards(rank: int, device_index: int, files: list,
 
     ctx = ShardContext(device, spec.model_path, spec.weight_map, spec.transform_cfg)
     out_weight_map: dict = {}
+    checkpoint_weight_maps: dict = {}
     totals: dict = {}
 
     write_thread: Optional[Thread] = None
@@ -473,13 +529,24 @@ def _process_shards(rank: int, device_index: int, files: list,
         if is_inline:
             logger.info(f"[rank{rank}] Processing {n} shards (device={device})")
         for i, (file_name, resolved_path) in enumerate(files):
-            out_path = os.path.join(spec.save_path, file_name)
+            scope = _shard_scope(spec, file_name)
+            shard_weight_map = _shard_weight_map(spec, file_name)
+            local_name = _scope_local_name(file_name, scope)
+            out_path = _safe_output_path(spec.save_path, file_name)
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            out_path = _safe_output_path(spec.save_path, file_name)
+            output_map = checkpoint_weight_maps.setdefault(scope, {})
 
             if spec.resume:
-                resumed = _try_resume_shard(resolved_path, out_path, file_name, spec)
+                resumed = _try_resume_shard(
+                    resolved_path, out_path, file_name, spec,
+                    weight_map=shard_weight_map, local_name=local_name,
+                )
                 if resumed is not None:
                     fragment, shard_stats = resumed
-                    out_weight_map.update(fragment)
+                    output_map.update(fragment)
+                    if scope == "":
+                        out_weight_map.update(fragment)
                     merge_stats(totals, shard_stats)
                     totals["resumed_shards"] = totals.get("resumed_shards", 0) + 1
                     totals.setdefault("resumed_files", []).append(file_name)
@@ -495,6 +562,9 @@ def _process_shards(rank: int, device_index: int, files: list,
                     continue
 
             ctx.stats = {}
+            ctx.weight_map = shard_weight_map
+            ctx.weight_map_root = os.path.join(spec.model_path, scope)
+            ctx._pending_local_name = local_name
             new_state_dict = _process_one_shard(ctx, spec, file_name, resolved_path)
 
             # Reject plan/execution mismatches before writing, not on the next resume.
@@ -502,7 +572,7 @@ def _process_shards(rank: int, device_index: int, files: list,
                 _src_meta = _source_meta(_s, spec)
             _ek_kwargs = {}
             if _expected_keys_accepts_weight_map(spec.expected_output_keys):
-                _ek_kwargs["weight_map"] = spec.weight_map
+                _ek_kwargs["weight_map"] = shard_weight_map
             _expected = set(spec.expected_output_keys(
                 _src_meta, spec.transform_cfg, **_ek_kwargs))
             _actual = set(new_state_dict.keys())
@@ -535,7 +605,9 @@ def _process_shards(rank: int, device_index: int, files: list,
             write_thread.start()
 
             for k in new_state_dict:
-                out_weight_map[k] = file_name
+                output_map[k] = local_name
+                if scope == "":
+                    out_weight_map[k] = local_name
             del new_state_dict  # The writer retains tensors through its default arguments.
             torch.cuda.empty_cache()
             if shared_counter is not None:
@@ -552,7 +624,11 @@ def _process_shards(rank: int, device_index: int, files: list,
         ctx.close()
         close_writer()
 
-    return {"weight_map": out_weight_map, "stats": totals}
+    return {
+        "weight_map": out_weight_map,
+        "checkpoint_weight_maps": checkpoint_weight_maps,
+        "stats": totals,
+    }
 
 
 def _process_one_shard(ctx: ShardContext, spec: ShardRunSpec,
@@ -564,13 +640,14 @@ def _process_one_shard(ctx: ShardContext, spec: ShardRunSpec,
         new_state_dict[out_name] = tensor.detach().contiguous().cpu()
 
     with safe_open(resolved_path, framework="pt", device="cpu") as f:
-        ctx.begin_shard(file_name, f)
+        local_name = getattr(ctx, "_pending_local_name", None) or file_name
+        ctx.begin_shard(local_name, f)
         for weight_name in _weight_keys(f, spec):
             if spec.lazy_input is not None:
                 sl = f.get_slice(weight_name)
                 shape = list(sl.get_shape())
                 if spec.lazy_input(weight_name, shape, spec.transform_cfg,
-                                   weight_map=spec.weight_map):
+                                   weight_map=ctx.weight_map):
                     lazy = LazyWeight(weight_name, shape, sl.get_dtype(), chunk_rows=0)
                     for out_name, tensor in spec.process_tensor(
                             ctx, file_name, weight_name, lazy):
@@ -636,7 +713,8 @@ def _count_sidecar_rows(csv_path: str) -> int:
 
 
 def _try_resume_shard(src_path: str, out_path: str, file_name: str,
-                      spec: ShardRunSpec) -> Optional[tuple]:
+                      spec: ShardRunSpec, weight_map: Optional[dict] = None,
+                      local_name: Optional[str] = None) -> Optional[tuple]:
     if not os.path.exists(out_path):
         return None
     try:
@@ -654,7 +732,7 @@ def _try_resume_shard(src_path: str, out_path: str, file_name: str,
             src_meta = _source_meta(s, spec)
         ek_kwargs = {}
         if _expected_keys_accepts_weight_map(spec.expected_output_keys):
-            ek_kwargs["weight_map"] = spec.weight_map
+            ek_kwargs["weight_map"] = weight_map or spec.weight_map
         expected = set(spec.expected_output_keys(
             src_meta, spec.transform_cfg, **ek_kwargs))
 
@@ -705,7 +783,7 @@ def _try_resume_shard(src_path: str, out_path: str, file_name: str,
                     f"!= verify_rows {shard_stats['verify_rows']}; redoing shard"
                 )
                 return None
-        return {k: file_name for k in expected}, shard_stats
+        return {k: local_name or file_name for k in expected}, shard_stats
     except Exception as exc:
         logger.warning(f"[resume] Invalid output {os.path.basename(out_path)} ({exc}); redoing shard")
         return None
@@ -747,15 +825,26 @@ def partition_by_bytes(source_files: list, n_gpus: int) -> list:
 
 
 def _existing_outputs(save_path: str) -> list:
-    return sorted(glob(os.path.join(save_path, "*.safetensors")))
+    outputs = []
+    for root, dirs, filenames in os.walk(save_path, followlinks=False):
+        # Never recurse through a directory symlink during cleanup.
+        dirs[:] = [name for name in dirs
+                   if not os.path.islink(os.path.join(root, name))]
+        outputs.extend(
+            os.path.join(root, name) for name in filenames
+            if name.endswith(".safetensors")
+        )
+    return sorted(outputs)
 
 
 def _clean_outputs(save_path: str) -> None:
     # Full reruns remove stale shards and sidecars; resumes must retain both.
     for path in _existing_outputs(save_path):
-        os.remove(path)
+        os.remove(path)  # A file symlink removes only the link itself.
     verify_dir = os.path.join(save_path, "qlean_verify")
-    if os.path.isdir(verify_dir):
+    if os.path.islink(verify_dir):
+        os.unlink(verify_dir)
+    elif os.path.isdir(verify_dir):
         shutil.rmtree(verify_dir)
 
 

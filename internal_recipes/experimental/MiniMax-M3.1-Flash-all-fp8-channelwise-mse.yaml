@@ -1,0 +1,59 @@
+# MiniMax-M3.1-Flash: requantize NVFP4 MoE experts and MXFP8 dense weights
+# (shared experts / attention / dense MLP) to FP8 channelwise with the
+# mse-direct scale search (per-row MSE divisor grid).
+quant_stage:
+  quantization_modifiers:
+    GeneralQuantEngineModifier:
+      num_gpus: 0
+      resume: true
+      force_rerun: false
+
+      config_writer: compressed_tensors
+      primary_scheme: FP8_DYNAMIC
+      sglang_wa: false
+      dequant_dtype: fp32
+      nvfp4_group_size: 16
+      verify: bound
+
+      scale_search: mse
+      fp8_mse_divisor_min: 224.0
+      fp8_mse_divisor_max: 448.0
+      fp8_mse_divisor_step: 8.0
+
+      regions:
+        - name: ignore
+          match:
+            - "*lm_head*"
+            - "*embed_tokens*"
+            - "*norm.*"
+            - "*block_sparse_moe.gate.*"
+            - "*e_score_correction_bias"
+            - "*multi_modal_projector.*"
+            - "*patch_merge_mlp.*"
+            - "vision_tower.*"
+
+        - name: experts
+          match:
+            - "*.block_sparse_moe.experts.*.w1.weight_packed"
+            - "*.block_sparse_moe.experts.*.w2.weight_packed"
+            - "*.block_sparse_moe.experts.*.w3.weight_packed"
+          src: NVFP4
+          dst: FP8_DYNAMIC
+
+        - name: shared_experts
+          match: "*block_sparse_moe.shared_experts.*.weight"
+          src: MXFP8
+          dst: FP8_DYNAMIC
+
+        - name: attn
+          match: "*.self_attn.*.weight"
+          src: MXFP8
+          dst: FP8_DYNAMIC
+
+        - name: dense_mlp
+          match: "*.mlp.*.weight"
+          src: MXFP8
+          dst: FP8_DYNAMIC
+
+        - name: fallback
+          match: "*"

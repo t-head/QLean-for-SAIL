@@ -19,10 +19,10 @@ def quantizer_spy(monkeypatch):
 
     calls = []
 
-    def record(tensor, scheme):
+    def record(tensor, scheme, cfg=None):
         codes = torch.zeros_like(tensor, dtype=torch.int8)
         scale = torch.ones((*tensor.shape[:-1], 1), dtype=torch.float32, device=tensor.device)
-        calls.append(SimpleNamespace(tensor=tensor.clone(), scheme=scheme,
+        calls.append(SimpleNamespace(tensor=tensor.clone(), scheme=scheme, cfg=cfg,
                                      codes=codes, scale=scale))
         return codes, scale
 
@@ -325,3 +325,44 @@ def test_fp32_cast_and_unknown_dtype(tensor_factory, quantizer_spy):
     with pytest.raises(ValueError, match="Unknown cast dtype 'invalid'"):
         executor.execute_op(("cast", "x.weight", "invalid"), weight, {})
     assert calls == []
+
+
+def _write_dspark_source(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+
+    name = "language_model.model.dspark.layers.0.decoder_layer.self_attn.q_proj.weight"
+    directory = tmp_path / "dspark"
+    directory.mkdir()
+    save_file({
+        name: torch.ones((2, 4)).to(torch.float8_e4m3fn),
+        name + "_scale_inv": torch.ones((2, 1), dtype=torch.uint8),
+    }, str(directory / "model-dspark.safetensors"))
+    return name
+
+
+def test_dspark_source_is_indexed_and_routed_without_top_level_index_entry(tmp_path):
+    from qlean.modifiers_engine._runtime.source_inspect import inspect_source_regions
+
+    name = _write_dspark_source(tmp_path)
+    weight_map = {}
+    regions = [
+        {"name": "attn", "match": "*.self_attn.*.weight", "src": "mxfp8", "dst": "FP8_DYNAMIC"},
+        {"name": "fallback", "match": "*"},
+    ]
+    stats = inspect_source_regions(str(tmp_path), weight_map, regions)
+    assert weight_map == {
+        name: "dspark/model-dspark.safetensors",
+        name + "_scale_inv": "dspark/model-dspark.safetensors",
+    }
+    assert stats["attn"]["quant"] == 1
+    assert stats["attn"]["scale_ok"] == 1
+
+
+def test_unrouted_dspark_quantized_weight_fails_before_execution(tmp_path):
+    from qlean.modifiers_engine._runtime.source_inspect import inspect_source_regions
+
+    name = _write_dspark_source(tmp_path)
+    with pytest.raises(ValueError, match="falls into src=bf16 region 'fallback'") as error:
+        inspect_source_regions(str(tmp_path), {}, [{"name": "fallback", "match": "*"}])
+    assert name in str(error.value)

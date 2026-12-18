@@ -35,9 +35,11 @@ class ShardContext:
                  transform_cfg: dict):
         self.device = device
         self.model_path = model_path
+        self.weight_map_root = model_path
         self.weight_map = weight_map
         self.transform_cfg = transform_cfg
         self._cross_file_handles: dict = {}
+        self._pending_local_name = None
         self._cur_file: str = None
         self._cur_handle = None
         self.stats: dict = {}
@@ -67,12 +69,12 @@ class ShardContext:
             )
         if target_file == self._cur_file:
             return self._cur_handle
-        if target_file not in self._cross_file_handles:
-            self._cross_file_handles[target_file] = safe_open(
-                os.path.join(self.model_path, target_file),
-                framework="pt", device="cpu",
+        resolved_path = os.path.join(self.weight_map_root, target_file)
+        if resolved_path not in self._cross_file_handles:
+            self._cross_file_handles[resolved_path] = safe_open(
+                resolved_path, framework="pt", device="cpu",
             )
-        return self._cross_file_handles[target_file]
+        return self._cross_file_handles[resolved_path]
 
     def get_tensor_cpu(self, name: str) -> torch.Tensor:
         return self._handle_for(name).get_tensor(name)

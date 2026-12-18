@@ -10,15 +10,11 @@ logger = logging.getLogger(__name__)
 
 
 def preflight(source_files, max_shard_bytes_warn: int) -> None:
-    basenames = {}
+    output_paths = set()
     for file_name, resolved_path in source_files:
-        base = os.path.basename(file_name)
-        if base in basenames:
-            raise ValueError(
-                f"Duplicate source shard basename: {base} ({basenames[base]} and {file_name}). "
-                f"Same-name output uses basenames; duplicates would overwrite each other."
-            )
-        basenames[base] = file_name
+        if file_name in output_paths:
+            raise ValueError(f"Duplicate source shard path: {file_name}")
+        output_paths.add(file_name)
 
         size = os.path.getsize(resolved_path)
         if size > max_shard_bytes_warn:

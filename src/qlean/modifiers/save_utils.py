@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "update_config",
+    "normalize_sglang_expert_ignore",
+    "sglang_expert_ignore_aliases",
     "WA_for_sglang_config",
     "validate_acext_a8w4_shape",
     "preprocess_for_acext_a8w4",
@@ -93,6 +95,49 @@ def WA_for_sglang_config(config_file, fp8_channelwise_layers=None, fp8_blockwise
     with open(config_file, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False, sort_keys=True)
 
+_EXPERT_IGNORE_RE = re.compile(
+    r"^(?P<prefix>.*\.block_sparse_moe\.experts\.\d+)\.(?P<kind>w1|w2|w3)$"
+)
+_EXPERT_IGNORE_MAP = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
+# SGLang's minimax_m3 runtime maps checkpoint expert tensors w1/w2/w3 onto
+# gate_proj/down_proj/up_proj modules and matches quantization ignores against
+# those runtime module names. Only models verified to do this may rewrite
+# ignore entries; other models keep their checkpoint names.
+_SGLANG_EXPERT_IGNORE_MODELS = {
+    "minimax_m3_vl": _EXPERT_IGNORE_MAP,
+    "MiniMaxM3SparseForConditionalGeneration": _EXPERT_IGNORE_MAP,
+}
+
+
+def sglang_expert_ignore_aliases(config: dict | None) -> dict[str, str]:
+    """Return checkpoint-to-SGLang expert module names for confirmed models."""
+    if not isinstance(config, dict):
+        return {}
+    names = [config.get("model_type"), *(config.get("architectures") or ())]
+    for name in names:
+        aliases = _SGLANG_EXPERT_IGNORE_MODELS.get(name)
+        if aliases is not None:
+            return aliases
+    return {}
+
+
+def normalize_sglang_expert_ignore(
+    ignore: list[str], aliases: dict[str, str] | None = None
+) -> list[str]:
+    """Translate checkpoint expert names to SGLang runtime module names."""
+    normalized = []
+    for name in ignore:
+        match = _EXPERT_IGNORE_RE.match(name) if aliases else None
+        if match is None:
+            normalized.append(name)
+            continue
+        mapped = aliases.get(match.group("kind"))
+        normalized.append(
+            name if mapped is None else f"{match.group('prefix')}.{mapped}"
+        )
+    return normalized
+
+
 def update_config(
     config_path: str | os.PathLike,
     save_directory: str | os.PathLike,
@@ -102,6 +147,15 @@ def update_config(
 ):
     from qlean.utils.ct_compat import match_name
 
+    logger.info(f"Try find config in {config_path}")
+    config_file_path = _find_config_path(config_path)
+    config_data = None
+    if config_file_path is not None:
+        with open(config_file_path, "r") as file:
+            config_data = json.load(file)
+    ignore = normalize_sglang_expert_ignore(
+        ignore, sglang_expert_ignore_aliases(config_data)
+    )
     for i in range(len(ignore) - 1, -1, -1):
         if match_name("model.embed_tokens", ignore[i]):
             logger.debug(f"ignore list pop {ignore[i]}")
@@ -136,12 +190,8 @@ def update_config(
         }
 
     # write results to config.json file
-    logger.info(f"Try find config in {config_path}")
-    config_file_path = _find_config_path(config_path)
     if config_file_path is not None:
         config_file_name = os.path.basename(config_file_path)
-        with open(config_file_path, "r") as file:
-            config_data = json.load(file)
 
         config_data[QUANTIZATION_CONFIG_NAME] = qconfig_data
 

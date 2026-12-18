@@ -16,7 +16,7 @@ from pydantic import Field
 from qlean.utils.ct_compat import match_name
 
 from qlean.modifiers import Modifier, ModifierFactory, QuantizationMixin
-from qlean.modifiers.utils import validate_scheme, ensure_scales_in_weight_map
+from qlean.modifiers.utils import validate_scheme
 from qlean.modifiers.save_utils import update_config, WA_for_sglang_config
 from qlean.modifiers_engine._runtime import (
     make_hooks, run_engine, load_source_metadata, EngineModifierMixin,
@@ -35,8 +35,15 @@ from qlean.modifiers_engine._runtime.region_router import (
     derive_stream_map,
     report_region_hits,
 )
-from qlean.modifiers_engine._runtime.run_engine import copy_model_assets
-from qlean.modifiers_engine._runtime.source_inspect import inspect_source_regions, read_source_index
+from qlean.modifiers_engine._runtime.run_engine import (
+    copy_model_assets,
+    sync_nested_checkpoint_metadata,
+)
+from qlean.modifiers_engine._runtime.source_inspect import (
+    discover_source_layout,
+    inspect_source_regions,
+    read_source_index,
+)
 from qlean.modifiers_engine._runtime.verify import verify_op, write_verify_summary
 
 logger = logging.getLogger(__name__)
@@ -75,16 +82,25 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
     )
     scale_search: str = Field(
         default="absmax",
-        description="acext_int4 scale: absmax (per-row absmax/7) | mse (per-row MSE search)",
+        description="acext_int4 / FP8_DYNAMIC / FP8_BLOCK scale: absmax (per-row or per-block absmax/qmax) | "
+                    "mse (per-row or per-block MSE divisor search, aka mse-direct)",
     )
     mse_divisor_min: float = 4.0
     mse_divisor_max: float = 24.0
     mse_divisor_step: float = 0.25
+    # This grid covers all optimal E4M3 divisors for MXFP8 sources with E8M0 scales.
+    fp8_mse_divisor_min: float = 240.0
+    fp8_mse_divisor_max: float = 448.0
+    fp8_mse_divisor_step: float = 16.0
+    fp8_mse_refine_step: float = 0.0
 
     def on_initialize(self, state, *args, **kwargs):
         self.regions = normalize_regions(self.regions)
         validate_regions(self.regions)
         validate_region_srcs(self.regions)
+        region_dsts = {r.get("dst") for r in self.regions}
+        has_int4 = "acext_int4" in region_dsts
+        has_fp8 = bool(region_dsts & {"FP8_DYNAMIC", "FP8_BLOCK"})
         if self.dequant_dtype not in ("bf16", "fp32"):
             raise ValueError(
                 f"Unknown dequant_dtype: {self.dequant_dtype!r}, allowed: 'bf16' | 'fp32'"
@@ -113,10 +129,25 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
                     f"got min={self.mse_divisor_min}, max={self.mse_divisor_max}, "
                     f"step={self.mse_divisor_step}"
                 )
-            if not any(r.get("dst") == "acext_int4" for r in self.regions):
+            if not (has_int4 or has_fp8):
                 raise ValueError(
-                    "scale_search=mse requires at least one region with dst=acext_int4"
+                    "scale_search=mse requires at least one region with "
+                    "dst=acext_int4, dst=FP8_DYNAMIC or dst=FP8_BLOCK"
                 )
+            if has_fp8:
+                if (self.fp8_mse_divisor_min <= 0
+                        or self.fp8_mse_divisor_max < self.fp8_mse_divisor_min
+                        or self.fp8_mse_divisor_step <= 0):
+                    raise ValueError(
+                        "Invalid MSE fp8 divisor grid: requires min > 0, max >= min, step > 0, "
+                        f"got min={self.fp8_mse_divisor_min}, max={self.fp8_mse_divisor_max}, "
+                        f"step={self.fp8_mse_divisor_step}"
+                    )
+                if self.fp8_mse_refine_step < 0:
+                    raise ValueError(
+                        "fp8_mse_refine_step must be >= 0 (0 disables the two-stage "
+                        f"refinement); got {self.fp8_mse_refine_step}"
+                    )
         if self.config_writer not in ("compressed_tensors",
                                       "mixed_precision_w4", "none"):
             raise ValueError(f"Unknown config_writer: {self.config_writer!r}")
@@ -130,7 +161,7 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
                     "config_writer=mixed_precision_w4 requires a region named 'experts': "
                     "expert_dtype is written only for this name"
                 )
-            if not any(r.get("dst") == "acext_int4" for r in self.regions):
+            if not has_int4:
                 raise ValueError(
                     "config_writer=mixed_precision_w4 requires at least one region with "
                     "dst=acext_int4"
@@ -150,9 +181,14 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
 
     def on_start(self, state, *args, **kwargs):
         super().on_start(state)
+        region_dsts = {r.get("dst") for r in self.regions}
+        has_int4 = "acext_int4" in region_dsts
+        has_fp8 = bool(region_dsts & {"FP8_DYNAMIC", "FP8_BLOCK"})
         torch.set_default_dtype(torch.bfloat16)
 
         config, weight_map = load_source_metadata(state.model.path, strip_quant_config=False)
+        layout = discover_source_layout(state.model.path)
+        weight_map = layout.checkpoint_maps[""]
         preserve_source_config = (
             self.config_writer == "none" and any(is_passthrough(r) for r in self.regions)
         )
@@ -173,9 +209,6 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             if not preserve_source_config:
                 section.pop("quantization_config", None)
 
-        need_dequant = any(effective_src(r) != "bf16" for r in self.regions)
-        if need_dequant:
-            ensure_scales_in_weight_map(weight_map, state.model.path)
         if self.extra_source_index is not None:
             # Extra index shard names must match the source; the union drives has_source_scale.
             if not os.path.exists(self.extra_source_index):
@@ -183,7 +216,7 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
                     f"extra_source_index does not exist: {self.extra_source_index}"
                 )
             extra_map = read_source_index(self.extra_source_index)
-            weight_map = {**weight_map, **extra_map}
+            weight_map.update(extra_map)
 
         hidden = self.hidden_size or (
             config["text_config"]["hidden_size"] if "text_config" in config
@@ -214,15 +247,35 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
                 self.mse_divisor_max,
                 self.mse_divisor_step,
             )
-        elif any(r.get("dst") == "acext_int4" for r in self.regions):
+            if has_fp8:
+                # Keep int4-only recipe fingerprints unchanged; fp8 fields are additive.
+                transform_cfg.update(
+                    fp8_mse_divisor_min=self.fp8_mse_divisor_min,
+                    fp8_mse_divisor_max=self.fp8_mse_divisor_max,
+                    fp8_mse_divisor_step=self.fp8_mse_divisor_step,
+                )
+                if self.fp8_mse_refine_step > 0:
+                    transform_cfg["fp8_mse_refine_step"] = self.fp8_mse_refine_step
+                logger.info(
+                    "[fp8] scale_search=mse (mse-direct) divisor grid "
+                    "[%s, %s] / %s, refine_step=%s",
+                    self.fp8_mse_divisor_min,
+                    self.fp8_mse_divisor_max,
+                    self.fp8_mse_divisor_step,
+                    self.fp8_mse_refine_step or "off",
+                )
+        elif has_int4:
             logger.info("[int4] scale_search=absmax (per-row absmax / 7)")
 
         # Dead-pattern checks also apply to unquantized sources.
-        inspect_source_regions(state.model.path, weight_map, self.regions)
+        inspect_source_regions(
+            state.model.path, weight_map, self.regions,
+            checkpoint_maps=layout.checkpoint_maps, headers=layout.headers,
+        )
 
         # Output dtype and names cannot distinguish identity copies from requantization.
         self._log_passthrough_regions()
-        source_files = list(state.model.model_)
+        source_files = layout.source_files
 
         # partial is spawn-picklable; share verify_dir with resume sidecar checks.
         verify_fn = None
@@ -247,6 +300,8 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             num_gpus=self.num_gpus, resume=self.resume,
             force_rerun=self.force_rerun,
             verify_dir=verify_dir,
+            checkpoint_maps=layout.checkpoint_maps,
+            shard_owners=layout.shard_owners,
         )
 
         report_region_hits(self.regions, stats)
@@ -256,11 +311,15 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             json.dump(config, f, indent=2, ensure_ascii=False, sort_keys=True)
         self._write_config(config_file, stats, expert_dtype_paths,
                            update_text_quant_config=update_text_quant_config)
+        sync_nested_checkpoint_metadata(
+            state.model.path, state.save_path,
+            preserve_source_config=preserve_source_config,
+        )
         if verify_dir is not None:
             write_verify_summary(verify_dir, source_files, stats)
 
         state.model.model_ = [
-            (fn, os.path.join(state.save_path, os.path.basename(fn)))
+            (fn, os.path.join(state.save_path, fn))
             for fn, _ in source_files
         ]
 
