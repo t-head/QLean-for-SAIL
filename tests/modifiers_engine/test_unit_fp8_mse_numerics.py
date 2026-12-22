@@ -230,3 +230,35 @@ def test_large_input_with_refine_keeps_finite_scale_and_absmax_bound():
         weight.double() - abs_codes.double() * abs_scale.double()
     ).square().mean(dim=1)
     assert (mse <= baseline).all()
+
+
+def test_mse_precision_is_per_row_independent_of_other_rows_and_chunks():
+    import torch
+    from qlean.modifiers.utils import fp8_channel_weight_quant_mse
+
+    small = torch.tensor([[8.0, 1.0, 0.0, 0.0], [8.0, 1.0, 0.0, 0.0]])
+    huge = torch.tensor([[float(2 ** 70), 3.0, -1.5, 0.25]])
+    grid = (240.0, 448.0, 16.0)
+
+    small_codes, small_scales = fp8_channel_weight_quant_mse(small, *grid)
+    huge_codes, huge_scales = fp8_channel_weight_quant_mse(huge, *grid)
+    combined = torch.cat((small, huge), dim=0)
+    combined_codes, combined_scales = fp8_channel_weight_quant_mse(combined, *grid)
+
+    # The huge row switches only its own scoring to float64.
+    torch.testing.assert_close(
+        combined_scales[0:2], small_scales, rtol=0, atol=0)
+    torch.testing.assert_close(
+        combined_scales[2:3], huge_scales, rtol=0, atol=0)
+    torch.testing.assert_close(
+        combined_codes[0:2].float(), small_codes.float(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        combined_codes[2:3].float(), huge_codes.float(), rtol=0, atol=0)
+
+    chunk_edges = [(0, 2), (2, 3), (0, 1), (1, 2), (1, 3)]
+    for a, b in chunk_edges:
+        codes, scales = fp8_channel_weight_quant_mse(combined[a:b], *grid)
+        torch.testing.assert_close(
+            scales, combined_scales[a:b], rtol=0, atol=0)
+        torch.testing.assert_close(
+            codes.float(), combined_codes[a:b].float(), rtol=0, atol=0)

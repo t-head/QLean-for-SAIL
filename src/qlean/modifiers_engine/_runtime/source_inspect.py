@@ -11,7 +11,10 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from qlean.modifiers_engine._runtime.scale_utils import find_scale_name
+from qlean.modifiers_engine._runtime.scale_utils import (
+    SCALE_RULES_BY_KIND,
+    find_scale_name,
+)
 from qlean.modifiers_engine._runtime.region_router import (
     CONSUMED_SOURCE_SUFFIXES,
     SRC_KIND,
@@ -66,6 +69,39 @@ def _read_safetensors_header(path: str) -> dict:
 
 def _is_scale_key(name: str) -> bool:
     return any(name.endswith(s) for s in _SCALE_KEY_SUFFIXES)
+
+
+def _local_name_for_scope(file_name: str, scope: str) -> str:
+    if not scope:
+        return file_name
+    prefix = scope + "/"
+    return file_name[len(prefix):] if file_name.startswith(prefix) else file_name
+
+
+def _associated_aux_keys(weight_name: str, header: dict) -> list:
+    """Return auxiliary scale keys present in header that belong to weight_name."""
+    found = []
+    seen = set()
+    for kind in SCALE_RULES_BY_KIND:
+        candidate = find_scale_name(weight_name, header, kind=kind)
+        if candidate is None or candidate == weight_name or candidate in seen:
+            continue
+        seen.add(candidate)
+        found.append(candidate)
+    for strip, add in SCALE_RULES_BY_KIND["nvfp4"]:
+        if strip and not weight_name.endswith(strip):
+            continue
+        base = weight_name[:-len(strip)] if strip else weight_name
+        scale_name = base + add
+        if not scale_name.endswith("_scale"):
+            continue
+        globals_ = (f"{scale_name}_2",
+                    f"{scale_name[:-len('_scale')]}_global_scale")
+        for candidate in globals_:
+            if candidate in header and candidate not in seen:
+                seen.add(candidate)
+                found.append(candidate)
+    return found
 
 
 @dataclass
@@ -169,6 +205,27 @@ def discover_source_layout(model_path: str) -> SourceLayout:
                     f"{previous!r} and {local_name!r} of checkpoint {scope!r}"
                 )
             weight_map[key] = local_name
+        # Fill omitted auxiliary keys only for tensors each member already declares
+        # in this shard; unrelated header tensors stay out of that namespace.
+        for member_scope in list(shard_members.get(file_name, [])):
+            if member_scope == scope:
+                continue
+            member_map = checkpoint_maps[member_scope]
+            member_local = _local_name_for_scope(file_name, member_scope)
+            member_keys = [
+                key for key, value in member_map.items()
+                if value == member_local and not _is_scale_key(key)
+            ]
+            for key in member_keys:
+                for aux in _associated_aux_keys(key, header):
+                    previous = member_map.get(aux)
+                    if previous is not None and previous != member_local:
+                        raise ValueError(
+                            f"[source inspect] Duplicate tensor {aux!r} in shards "
+                            f"{previous!r} and {member_local!r} of checkpoint "
+                            f"{member_scope!r}"
+                        )
+                    member_map[aux] = member_local
 
     return SourceLayout(checkpoint_maps, shard_owners, source_files, headers, shard_members)
 

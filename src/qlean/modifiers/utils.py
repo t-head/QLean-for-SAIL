@@ -147,7 +147,8 @@ def _fp8_mse_divisor_search(
         torch.full_like(abs_max, divisors[0]) if refine_step is not None else None
     )
 
-    # Choose the scoring precision once per input instead of syncing on every candidate.
+    # Choose the scoring precision per row so rows stay independent of each other
+    # and streaming chunk boundaries, while syncing only once per search.
     f32_max = torch.finfo(torch.float32).max
     qmax_abs = max(abs(float(qmin)), abs(float(qmax)))
     abs_max_d = abs_max.double()
@@ -158,22 +159,38 @@ def _fp8_mse_divisor_search(
     worst_square = (
         (abs_max_d + qmax_abs * max_scale).square() * groups.shape[1]
     )
-    use_stable = bool(
-        (torch.isnan(worst_square) | (worst_square > float(f32_max))).any().item()
-    )
+    stable_rows_mask = torch.isnan(worst_square) | (worst_square > float(f32_max))
+    n_rows = groups.shape[0]
+    n_stable = int(stable_rows_mask.sum().item())
+    all_stable = n_rows > 0 and n_stable == n_rows
+    mixed = 0 < n_stable < n_rows
+    if all_stable:
+        groups_d = groups.double()
+    if mixed:
+        stable_indices = stable_rows_mask.nonzero(as_tuple=True)[0]
+        groups_stable = groups.index_select(0, stable_indices).double()
 
     def score(divisor):
         scale = torch.clamp(abs_max / divisor, min=eps)
         scale_expanded = scale.unsqueeze(1)
         quantized = torch.clamp(groups / scale_expanded, qmin, qmax).to(qtype)
-        if use_stable:
-            dequantized = quantized.float().double() * scale_expanded.double()
-            error = groups.double() - dequantized
+        if all_stable:
+            error = groups_d - quantized.double() * scale_expanded.double()
             mse = error.square().mean(dim=1)
         else:
             dequantized = quantized.float() * scale_expanded
             error = groups - dequantized
             mse = (error ** 2).mean(dim=1).double()
+            if mixed:
+                stable_scale = scale.index_select(0, stable_indices)
+                stable_error = (
+                    groups_stable
+                    - quantized.index_select(0, stable_indices).double()
+                    * stable_scale.unsqueeze(1).double()
+                )
+                mse.index_copy_(
+                    0, stable_indices, stable_error.square().mean(dim=1)
+                )
         return mse, scale
 
     for divisor in divisors:

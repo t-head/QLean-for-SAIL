@@ -58,7 +58,15 @@ from qlean.modifiers_engine._runtime.plan import (
     PLAN_IR_VERSION,
 )
 from qlean.modifiers_engine._runtime.preflight import preflight
-from qlean.modifiers_engine._runtime.region_router import _match_pattern, _validate_match_pattern
+from qlean.modifiers_engine._runtime.region_router import (
+    CONSUMED_SOURCE_SUFFIXES,
+    _match_pattern,
+    _validate_match_pattern,
+)
+from qlean.modifiers_engine._runtime.scale_utils import (
+    SCALE_RULES_BY_KIND,
+    find_scale_name,
+)
 from qlean.modifiers_engine._runtime.verify import close_writer, sidecar_path
 from qlean.modifiers_engine._runtime.fingerprint import (
     build_fingerprint,
@@ -69,6 +77,11 @@ from qlean.modifiers_engine._runtime.fingerprint import (
 logger = logging.getLogger(__name__)
 
 STATS_METADATA_KEY = "qlean_shard_stats"
+STATS_BY_SCOPE_METADATA_KEY = "qlean_shard_stats_by_scope"
+
+_AUXILIARY_SOURCE_SUFFIXES = frozenset(
+    suffix for suffixes in CONSUMED_SOURCE_SUFFIXES.values() for suffix in suffixes
+)
 
 
 class EngineRunResult(dict):
@@ -215,6 +228,114 @@ def _scope_local_name(file_name: str, scope: str) -> str:
     return file_name[len(prefix):] if file_name.startswith(prefix) else file_name
 
 
+def _scope_physical_name(scope: str, local_name: str) -> str:
+    relative = os.path.join(scope, local_name) if scope else local_name
+    return os.path.normpath(relative).replace(os.sep, "/")
+
+
+def _is_auxiliary_source_key(name: str) -> bool:
+    return any(name.endswith(suffix) for suffix in _AUXILIARY_SOURCE_SUFFIXES)
+
+
+def _scale_target(weight_map: dict, scope: str, weight_name: str, kind: str):
+    scale_name = find_scale_name(weight_name, weight_map, kind=kind)
+    if scale_name is None:
+        return None
+    return (
+        _scope_physical_name(scope, weight_map[scale_name]),
+        scale_name,
+    )
+
+
+def _nvfp4_global_target(weight_map: dict, scope: str, weight_name: str):
+    for strip, add in SCALE_RULES_BY_KIND["nvfp4"]:
+        if strip and not weight_name.endswith(strip):
+            continue
+        base = weight_name[:-len(strip)] if strip else weight_name
+        scale_name = base + add
+        if scale_name not in weight_map:
+            continue
+        base_scale = scale_name[:-len("_scale")]
+        for candidate in (f"{scale_name}_2", f"{base_scale}_global_scale"):
+            if candidate in weight_map:
+                return (
+                    scale_name,
+                    candidate,
+                    _scope_physical_name(scope, weight_map[candidate]),
+                )
+    return None
+
+
+def _validate_shared_shard_resolution(spec: ShardRunSpec) -> None:
+    """Reject shared shards whose members resolve different source scale tensors."""
+    if spec.checkpoint_maps is None:
+        return
+    for file_name, _ in spec.source_files:
+        members = _shard_members(spec, file_name)
+        if len(members) < 2:
+            continue
+        owner_scope = _shard_scope(spec, file_name)
+        owner_map = spec.checkpoint_maps.get(owner_scope)
+        if owner_map is None:
+            owner_map = spec.weight_map
+        for member_scope in members:
+            if member_scope == owner_scope:
+                continue
+            member_map = spec.checkpoint_maps.get(member_scope)
+            if member_map is None:
+                continue
+            member_local = _scope_local_name(file_name, member_scope)
+            member_keys = sorted(
+                key for key, local in member_map.items()
+                if local == member_local and not _is_auxiliary_source_key(key)
+            )
+            for key in member_keys:
+                for kind in SCALE_RULES_BY_KIND:
+                    owner_target = _scale_target(owner_map, owner_scope, key, kind)
+                    member_target = _scale_target(member_map, member_scope, key, kind)
+                    if owner_target != member_target:
+                        raise ValueError(
+                            f"[shared shard] {file_name!r} is shared by scopes "
+                            f"{members!r}, but key {key!r} ({kind}) resolves to "
+                            f"different scale tensors: owner scope {owner_scope!r} "
+                            f"-> {owner_target!r}, member scope {member_scope!r} "
+                            f"-> {member_target!r}. A shared physical shard must "
+                            f"resolve the same source scales for every member; "
+                            f"use separate shards or align the member maps."
+                        )
+                owner_global = _nvfp4_global_target(owner_map, owner_scope, key)
+                member_global = _nvfp4_global_target(member_map, member_scope, key)
+                if owner_global != member_global:
+                    raise ValueError(
+                        f"[shared shard] {file_name!r} is shared by scopes "
+                        f"{members!r}, but key {key!r} resolves to different nvfp4 "
+                        f"global scales: owner scope {owner_scope!r} -> "
+                        f"{owner_global!r}, member scope {member_scope!r} -> "
+                        f"{member_global!r}. A shared physical shard must resolve "
+                        f"the same source scales for every member."
+                    )
+
+
+def _shared_member_stats(spec: ShardRunSpec, file_name: str, members: list,
+                        shard_stats: dict, key_stats: dict) -> dict:
+    """Attribute per-source-key statistics to each member of a shared shard."""
+    if len(members) <= 1 or not key_stats or spec.checkpoint_maps is None:
+        return {scope: shard_stats for scope in members}
+    by_scope = {}
+    for scope in members:
+        scoped_map = spec.checkpoint_maps.get(scope) or {}
+        local_name = _scope_local_name(file_name, scope)
+        source_keys = {
+            key for key, mapped in scoped_map.items() if mapped == local_name
+        }
+        member_stats = {}
+        for key, part in key_stats.items():
+            if key in source_keys and part:
+                merge_stats(member_stats, part)
+        by_scope[scope] = member_stats
+    return by_scope
+
+
 def _shard_members(spec: ShardRunSpec, file_name: str) -> list:
     owner = _shard_scope(spec, file_name)
     if spec.shard_members is not None and file_name in spec.shard_members:
@@ -301,6 +422,7 @@ class ShardEngine:
             _safe_output_path(spec.save_path, file_name)
 
         preflight(spec.source_files, spec.max_shard_bytes_warn)
+        _validate_shared_shard_resolution(spec)
 
         visible = torch.cuda.device_count() if torch.cuda.is_available() else 0
         n_gpus = spec.num_gpus if spec.num_gpus > 0 else max(1, visible)
@@ -608,9 +730,14 @@ def _process_shards(rank: int, device_index: int, files: list,
                 resumed = _try_resume_shard(
                     resolved_path, out_path, file_name, spec,
                     weight_map=shard_weight_map, local_name=local_name,
+                    include_scope_stats=len(members) > 1,
                 )
                 if resumed is not None:
-                    fragment, shard_stats = resumed
+                    if len(members) > 1:
+                        fragment, shard_stats, shard_stats_by_scope = resumed
+                    else:
+                        fragment, shard_stats = resumed
+                        shard_stats_by_scope = None
                     if len(members) > 1:
                         with safe_open(resolved_path, framework="pt") as _s:
                             _src_meta = _source_meta(_s, spec)
@@ -631,9 +758,14 @@ def _process_shards(rank: int, device_index: int, files: list,
                                     out_weight_map[k] = member_local
                     merge_stats(totals, shard_stats)
                     for member_scope in members:
+                        if shard_stats_by_scope is not None:
+                            member_stats = shard_stats_by_scope.get(
+                                member_scope, shard_stats)
+                        else:
+                            member_stats = shard_stats
                         merge_stats(
                             checkpoint_stats.setdefault(member_scope, {}),
-                            shard_stats,
+                            member_stats,
                         )
                     totals["resumed_shards"] = totals.get("resumed_shards", 0) + 1
                     totals.setdefault("resumed_files", []).append(file_name)
@@ -649,6 +781,7 @@ def _process_shards(rank: int, device_index: int, files: list,
                     continue
 
             ctx.stats = {}
+            ctx.key_stats = {}
             ctx.weight_map = shard_weight_map
             ctx.weight_map_root = os.path.join(spec.model_path, scope)
             ctx._pending_local_name = local_name
@@ -672,23 +805,29 @@ def _process_shards(rank: int, device_index: int, files: list,
                     f"  Extra ({len(_extra)}): {_extra[:10]}"
                 )
 
+            key_stats = ctx.key_stats
             shard_stats = ctx.take_stats()
+            shard_stats_by_scope = _shared_member_stats(
+                spec, file_name, members, shard_stats, key_stats)
             merge_stats(totals, shard_stats)
             for member_scope in members:
                 merge_stats(
-                    checkpoint_stats.setdefault(member_scope, {}), shard_stats,
+                    checkpoint_stats.setdefault(member_scope, {}),
+                    shard_stats_by_scope[member_scope],
                 )
 
             # Write final paths directly to avoid NFS rename deadlocks; resume checks truncation.
             _join_write()
-            meta_json = json.dumps(shard_stats, ensure_ascii=False)
+            metadata = {
+                STATS_METADATA_KEY: json.dumps(shard_stats, ensure_ascii=False),
+            }
+            if len(members) > 1:
+                metadata[STATS_BY_SCOPE_METADATA_KEY] = json.dumps(
+                    shard_stats_by_scope, ensure_ascii=False)
 
-            def _write(sd=new_state_dict, path=out_path, meta=meta_json):
+            def _write(sd=new_state_dict, path=out_path, meta=metadata):
                 try:
-                    safe_save_file(sd, path, metadata={
-                        "format": "pt",
-                        STATS_METADATA_KEY: meta,
-                    })
+                    safe_save_file(sd, path, metadata={"format": "pt", **meta})
                 except BaseException as exc:  # noqa: BLE001 -- Re-raise on the main thread.
                     write_exc.append(exc)
 
@@ -754,6 +893,7 @@ def _process_one_shard(ctx: ShardContext, spec: ShardRunSpec,
                             ctx, file_name, weight_name, lazy):
                         _emit(out_name, tensor)
                     ctx.bump("processed_tensors")
+                    ctx.attribute_stats(weight_name)
                     continue
 
             # LazyWeight avoids OOM from materializing and dequantizing entire tables.
@@ -771,6 +911,7 @@ def _process_one_shard(ctx: ShardContext, spec: ShardRunSpec,
                     _emit(out_name, tensor)
                 ctx.bump("processed_tensors")
                 ctx.bump("streamed_tensors")
+                ctx.attribute_stats(weight_name)
                 continue
 
             raw = f.get_tensor(weight_name)
@@ -784,8 +925,10 @@ def _process_one_shard(ctx: ShardContext, spec: ShardRunSpec,
             for out_name, tensor in spec.process_tensor(ctx, file_name, weight_name, weight):
                 _emit(out_name, tensor)
             ctx.bump("processed_tensors")
+            ctx.attribute_stats(weight_name)
             del weight
 
+    ctx.merge_attributed_stats()
     return new_state_dict
 
 
@@ -815,7 +958,8 @@ def _count_sidecar_rows(csv_path: str) -> int:
 
 def _try_resume_shard(src_path: str, out_path: str, file_name: str,
                       spec: ShardRunSpec, weight_map: Optional[dict] = None,
-                      local_name: Optional[str] = None) -> Optional[tuple]:
+                      local_name: Optional[str] = None,
+                      include_scope_stats: bool = False) -> Optional[tuple]:
     if not os.path.exists(out_path):
         return None
     try:
@@ -884,7 +1028,23 @@ def _try_resume_shard(src_path: str, out_path: str, file_name: str,
                     f"!= verify_rows {shard_stats['verify_rows']}; redoing shard"
                 )
                 return None
-        return {k: local_name or file_name for k in expected}, shard_stats
+        scope_stats = None
+        if include_scope_stats:
+            raw_scope_stats = metadata.get(STATS_BY_SCOPE_METADATA_KEY)
+            if raw_scope_stats:
+                try:
+                    parsed = json.loads(raw_scope_stats)
+                    if isinstance(parsed, dict):
+                        scope_stats = parsed
+                except Exception as exc:
+                    logger.warning(
+                        f"[resume] {os.path.basename(out_path)} has corrupt per-scope "
+                        f"stats metadata ({exc}); falling back to whole-shard statistics"
+                    )
+        weight_map_fragment = {k: local_name or file_name for k in expected}
+        if include_scope_stats:
+            return weight_map_fragment, shard_stats, scope_stats
+        return weight_map_fragment, shard_stats
     except Exception as exc:
         logger.warning(f"[resume] Invalid output {os.path.basename(out_path)} ({exc}); redoing shard")
         return None

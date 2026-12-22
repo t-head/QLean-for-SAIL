@@ -43,6 +43,7 @@ class ShardContext:
         self._cur_file: str = None
         self._cur_handle = None
         self.stats: dict = {}
+        self.key_stats: dict = {}
 
     def begin_shard(self, file_name: str, handle) -> None:
         self._cur_file = file_name
@@ -59,6 +60,27 @@ class ShardContext:
         stats = self.stats
         self.stats = {}
         return stats
+
+    def attribute_stats(self, weight_name: str) -> None:
+        """Move accrued stats into per-weight attribution."""
+        part = self.take_stats()
+        if not part:
+            return
+        bucket = self.key_stats.setdefault(weight_name, {})
+        for key, value in part.items():
+            if isinstance(value, list):
+                bucket.setdefault(key, []).extend(value)
+            else:
+                bucket[key] = bucket.get(key, 0) + value
+
+    def merge_attributed_stats(self) -> None:
+        """Fold per-weight attribution back into shard totals."""
+        for part in self.key_stats.values():
+            for key, value in part.items():
+                if isinstance(value, list):
+                    self.stats.setdefault(key, []).extend(value)
+                else:
+                    self.stats[key] = self.stats.get(key, 0) + value
 
     def _handle_for(self, name: str):
         target_file = self.weight_map.get(name)

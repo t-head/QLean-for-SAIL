@@ -1048,3 +1048,184 @@ def test_shared_physical_shard_updates_all_members_once(tmp_path):
     assert sorted(resumed["seen_tensors"]) == sorted(result["seen_tensors"])
     assert resumed.stats_by_scope == result.stats_by_scope
     assert resumed.weight_maps_by_scope == result.weight_maps_by_scope
+
+
+def test_discover_source_layout_fills_member_scale_keys_without_unrelated_tensors(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.source_inspect import (
+        discover_source_layout,
+        inspect_source_regions,
+    )
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    save_file({
+        "x.weight": torch.ones((2, 4)).to(torch.float8_e4m3fn),
+        "x.weight_scale_inv": torch.ones((1, 1), dtype=torch.float32),
+        "y.weight_packed": torch.zeros((2, 4), dtype=torch.uint8),
+        "y.weight_scale": torch.ones((2, 2), dtype=torch.float32),
+        "y.weight_scale_2": torch.ones((1,), dtype=torch.float32),
+        "unrelated.weight": torch.ones((2, 2), dtype=torch.bfloat16),
+    }, str(draft / "shared.safetensors"))
+    (source / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {
+            "x.weight": "draft/shared.safetensors",
+            "x.weight_scale_inv": "draft/shared.safetensors",
+            "y.weight_packed": "draft/shared.safetensors",
+            "y.weight_scale": "draft/shared.safetensors",
+            "y.weight_scale_2": "draft/shared.safetensors",
+            "unrelated.weight": "draft/shared.safetensors",
+        },
+    }))
+    (draft / "config.json").write_text("{}")
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {
+            "x.weight": "shared.safetensors",
+            "y.weight_packed": "shared.safetensors",
+        },
+    }))
+
+    layout = discover_source_layout(str(source))
+
+    assert layout.shard_members["draft/shared.safetensors"] == ["", "draft"]
+    assert layout.checkpoint_maps["draft"] == {
+        "x.weight": "shared.safetensors",
+        "x.weight_scale_inv": "shared.safetensors",
+        "y.weight_packed": "shared.safetensors",
+        "y.weight_scale": "shared.safetensors",
+        "y.weight_scale_2": "shared.safetensors",
+    }
+    assert "unrelated.weight" not in layout.checkpoint_maps["draft"]
+
+    stats = inspect_source_regions(
+        str(source), {}, [
+            {"name": "fp8", "match": "x.weight", "src": "fp8_block", "dst": "bf16"},
+            {"name": "nvfp4", "match": "y.weight_packed", "src": "nvfp4", "dst": "bf16"},
+            {"name": "fallback", "match": "*"},
+        ],
+        checkpoint_maps=layout.checkpoint_maps, headers=layout.headers,
+    )
+    assert stats["fp8"]["scale_ok"] == stats["fp8"]["quant"] == 2
+    assert stats["nvfp4"]["scale_ok"] == stats["nvfp4"]["quant"] == 2
+
+
+def test_engine_rejects_shared_shard_with_incompatible_member_scales(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import run_engine
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output = tmp_path / "output"
+    weight = torch.ones((2, 4)).to(torch.float8_e4m3fn)
+    save_file({"x.weight": weight}, str(draft / "shared.safetensors"))
+    save_file({"x.weight_scale_inv": torch.ones((1, 1))},
+              str(source / "root_scale.safetensors"))
+    save_file({"x.weight_scale_inv": torch.full((1, 1), 2.0)},
+              str(draft / "draft_scale.safetensors"))
+    (source / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {
+            "x.weight": "draft/shared.safetensors",
+            "x.weight_scale_inv": "root_scale.safetensors",
+        },
+    }))
+    (draft / "config.json").write_text("{}")
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {
+            "x.weight": "shared.safetensors",
+            "x.weight_scale_inv": "draft_scale.safetensors",
+        },
+    }))
+    layout = discover_source_layout(str(source))
+
+    with pytest.raises(ValueError, match="resolves to different scale tensors") as caught:
+        run_engine(
+            str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+            process_tensor=_copy_tensor, expected_output_keys=_copy_expected_keys,
+            transform_cfg={}, num_gpus=1, resume=False, force_rerun=True,
+            checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+            shard_members=layout.shard_members,
+        )
+    assert "draft/shared.safetensors" in str(caught.value)
+    assert "root_scale.safetensors" in str(caught.value)
+    assert "draft/draft_scale.safetensors" in str(caught.value)
+    assert not output.exists()
+
+
+def test_shared_shard_attributes_stats_to_member_source_keys_and_resumes(tmp_path):
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import run_engine
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output = tmp_path / "output"
+    save_file({"root.weight": torch.ones(1, 1)},
+              str(source / "root.safetensors"))
+    save_file({
+        "shared.weight": torch.ones(1, 1),
+        "root_only.weight": torch.full((1, 1), 2.0),
+    }, str(draft / "shared.safetensors"))
+    (source / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {
+            "shared.weight": "draft/shared.safetensors",
+            "root_only.weight": "draft/shared.safetensors",
+            "root.weight": "root.safetensors",
+        },
+    }))
+    (draft / "config.json").write_text("{}")
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {
+            "shared.weight": "shared.safetensors",
+        },
+    }))
+    layout = discover_source_layout(str(source))
+    assert layout.shard_members["draft/shared.safetensors"] == ["", "draft"]
+
+    def run(resume):
+        return run_engine(
+            str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+            process_tensor=_record_shared_stats, expected_output_keys=_copy_expected_keys,
+            transform_cfg={}, num_gpus=1, resume=resume, force_rerun=not resume,
+            checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+            shard_members=layout.shard_members,
+        )
+
+    result = run(resume=False)
+
+    assert sorted(result["seen_tensors"]) == [
+        "root.weight", "root_only.weight", "shared.weight",
+    ]
+    assert result["processed_tensors"] == 3
+    assert sorted(result.stats_by_scope[""]["seen_tensors"]) == [
+        "root.weight", "root_only.weight", "shared.weight",
+    ]
+    assert result.stats_by_scope[""]["processed_tensors"] == 3
+    assert result.stats_by_scope["draft"]["seen_tensors"] == ["shared.weight"]
+    assert result.stats_by_scope["draft"]["processed_tensors"] == 1
+    assert result.weight_maps_by_scope["draft"] == {
+        "shared.weight": "shared.safetensors",
+    }
+
+    with safe_open(str(output / "draft" / "shared.safetensors"), framework="pt") as handle:
+        metadata = handle.metadata() or {}
+    shard_stats = json.loads(metadata["qlean_shard_stats"])
+    scope_stats = json.loads(metadata["qlean_shard_stats_by_scope"])
+    assert sorted(shard_stats["seen_tensors"]) == ["root_only.weight", "shared.weight"]
+    assert sorted(scope_stats[""]["seen_tensors"]) == [
+        "root_only.weight", "shared.weight",
+    ]
+    assert scope_stats["draft"]["seen_tensors"] == ["shared.weight"]
+
+    resumed = run(resume=True)
+    assert resumed.get("resumed_shards") == 2
+    assert sorted(resumed["seen_tensors"]) == sorted(result["seen_tensors"])
+    assert resumed.stats_by_scope == result.stats_by_scope
+    assert resumed.weight_maps_by_scope == result.weight_maps_by_scope
