@@ -154,6 +154,7 @@ class ShardRunSpec:
     lazy_input: Optional[Callable] = None
     checkpoint_maps: Optional[dict] = None
     shard_owners: Optional[dict] = None
+    shard_members: Optional[dict] = None
 
     def __post_init__(self):
         for fname in ("dequant_map", "stream_map"):
@@ -208,7 +209,53 @@ def _shard_weight_map(spec: ShardRunSpec, file_name: str) -> dict:
 
 
 def _scope_local_name(file_name: str, scope: str) -> str:
-    return file_name[len(scope) + 1:] if scope else file_name
+    if not scope:
+        return file_name
+    prefix = scope + "/"
+    return file_name[len(prefix):] if file_name.startswith(prefix) else file_name
+
+
+def _shard_members(spec: ShardRunSpec, file_name: str) -> list:
+    owner = _shard_scope(spec, file_name)
+    if spec.shard_members is not None and file_name in spec.shard_members:
+        members = [owner]
+        for scope in spec.shard_members[file_name]:
+            if scope not in members:
+                members.append(scope)
+        return members
+    if spec.checkpoint_maps is None:
+        return [owner]
+    members = [owner]
+    for scope, scoped_map in spec.checkpoint_maps.items():
+        if scope == owner or not scope or not scoped_map:
+            continue
+        prefix = scope + "/"
+        if not file_name.startswith(prefix):
+            continue
+        local_name = file_name[len(prefix):]
+        if any(value == local_name for value in scoped_map.values()):
+            members.append(scope)
+    return members
+
+
+def _member_output_keys(spec: ShardRunSpec, scope: str, file_name: str,
+                        src_meta: dict, actual_keys) -> set:
+    if spec.checkpoint_maps is None:
+        return set()
+    scoped_map = spec.checkpoint_maps.get(scope) or {}
+    local_name = _scope_local_name(file_name, scope)
+    source_keys = {key for key, value in scoped_map.items()
+                   if value == local_name}
+    if not source_keys:
+        return set()
+    scoped_meta = {key: meta for key, meta in src_meta.items()
+                   if key in source_keys}
+    kwargs = {}
+    if _expected_keys_accepts_weight_map(spec.expected_output_keys):
+        kwargs["weight_map"] = scoped_map
+    expected = set(spec.expected_output_keys(
+        scoped_meta, spec.transform_cfg, **kwargs))
+    return expected & set(actual_keys)
 
 
 def _safe_output_path(save_path: str, file_name: str) -> str:
@@ -550,12 +597,12 @@ def _process_shards(rank: int, device_index: int, files: list,
             logger.info(f"[rank{rank}] Processing {n} shards (device={device})")
         for i, (file_name, resolved_path) in enumerate(files):
             scope = _shard_scope(spec, file_name)
+            members = _shard_members(spec, file_name)
             shard_weight_map = _shard_weight_map(spec, file_name)
             local_name = _scope_local_name(file_name, scope)
             out_path = _safe_output_path(spec.save_path, file_name)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
             out_path = _safe_output_path(spec.save_path, file_name)
-            output_map = checkpoint_weight_maps.setdefault(scope, {})
 
             if spec.resume:
                 resumed = _try_resume_shard(
@@ -564,11 +611,30 @@ def _process_shards(rank: int, device_index: int, files: list,
                 )
                 if resumed is not None:
                     fragment, shard_stats = resumed
-                    output_map.update(fragment)
-                    if scope == "":
-                        out_weight_map.update(fragment)
+                    if len(members) > 1:
+                        with safe_open(resolved_path, framework="pt") as _s:
+                            _src_meta = _source_meta(_s, spec)
+                    else:
+                        _src_meta = {}
+                    for member_scope in members:
+                        member_local = _scope_local_name(file_name, member_scope)
+                        member_map = checkpoint_weight_maps.setdefault(member_scope, {})
+                        if member_scope == scope:
+                            member_keys = set(fragment)
+                        else:
+                            member_keys = _member_output_keys(
+                                spec, member_scope, file_name, _src_meta, fragment)
+                        for k in fragment:
+                            if k in member_keys:
+                                member_map[k] = member_local
+                                if member_scope == "":
+                                    out_weight_map[k] = member_local
                     merge_stats(totals, shard_stats)
-                    merge_stats(checkpoint_stats.setdefault(scope, {}), shard_stats)
+                    for member_scope in members:
+                        merge_stats(
+                            checkpoint_stats.setdefault(member_scope, {}),
+                            shard_stats,
+                        )
                     totals["resumed_shards"] = totals.get("resumed_shards", 0) + 1
                     totals.setdefault("resumed_files", []).append(file_name)
                     if shared_counter is not None:
@@ -608,7 +674,10 @@ def _process_shards(rank: int, device_index: int, files: list,
 
             shard_stats = ctx.take_stats()
             merge_stats(totals, shard_stats)
-            merge_stats(checkpoint_stats.setdefault(scope, {}), shard_stats)
+            for member_scope in members:
+                merge_stats(
+                    checkpoint_stats.setdefault(member_scope, {}), shard_stats,
+                )
 
             # Write final paths directly to avoid NFS rename deadlocks; resume checks truncation.
             _join_write()
@@ -626,10 +695,19 @@ def _process_shards(rank: int, device_index: int, files: list,
             write_thread = Thread(target=_write, daemon=True)
             write_thread.start()
 
-            for k in new_state_dict:
-                output_map[k] = local_name
-                if scope == "":
-                    out_weight_map[k] = local_name
+            for member_scope in members:
+                member_local = _scope_local_name(file_name, member_scope)
+                member_map = checkpoint_weight_maps.setdefault(member_scope, {})
+                if member_scope == scope:
+                    member_keys = set(new_state_dict)
+                else:
+                    member_keys = _member_output_keys(
+                        spec, member_scope, file_name, _src_meta, new_state_dict)
+                for k in new_state_dict:
+                    if k in member_keys:
+                        member_map[k] = member_local
+                        if member_scope == "":
+                            out_weight_map[k] = member_local
             del new_state_dict  # The writer retains tensors through its default arguments.
             torch.cuda.empty_cache()
             if shared_counter is not None:
@@ -847,23 +925,35 @@ def partition_by_bytes(source_files: list, n_gpus: int) -> list:
     return groups
 
 
+def _visible_walk(save_path: str):
+    for root, dirs, filenames in os.walk(save_path, followlinks=False):
+        # Never recurse through hidden or symlinked directories during cleanup.
+        dirs[:] = sorted(
+            name for name in dirs
+            if not name.startswith(".")
+            and not os.path.islink(os.path.join(root, name))
+        )
+        yield root, filenames
+
+
 def _existing_outputs(save_path: str) -> list:
     outputs = []
-    for root, dirs, filenames in os.walk(save_path, followlinks=False):
-        # Never recurse through a directory symlink during cleanup.
-        dirs[:] = [name for name in dirs
-                   if not os.path.islink(os.path.join(root, name))]
+    for root, filenames in _visible_walk(save_path):
         outputs.extend(
             os.path.join(root, name) for name in filenames
-            if name.endswith(".safetensors")
+            if not name.startswith(".") and name.endswith(".safetensors")
         )
     return sorted(outputs)
 
 
 def _clean_outputs(save_path: str) -> None:
-    # Full reruns remove stale shards and sidecars; resumes must retain both.
-    for path in _existing_outputs(save_path):
-        os.remove(path)  # A file symlink removes only the link itself.
+    # Full reruns remove stale shards, indexes and sidecars; resumes must retain both.
+    for root, filenames in _visible_walk(save_path):
+        for name in filenames:
+            if name.startswith("."):
+                continue
+            if name.endswith(".safetensors") or name == "model.safetensors.index.json":
+                os.remove(os.path.join(root, name))  # A file symlink removes only the link.
     verify_dir = os.path.join(save_path, "qlean_verify")
     if os.path.islink(verify_dir):
         os.unlink(verify_dir)

@@ -38,7 +38,14 @@ def get_checkpoint_files(model_stub: str | os.PathLike,
     if os.path.exists(model_stub):
         file_paths = walk_file_paths(model_stub, ignore=".", recursive=recursive)
     else:
-        file_paths = list_repo_files(model_stub)
+        file_paths = []
+        for file_path in list_repo_files(model_stub):
+            normalized = file_path.replace("\\", "/")
+            if not recursive and "/" in normalized:
+                continue
+            if any(part.startswith(".") for part in normalized.split("/")):
+                continue
+            file_paths.append(file_path)
 
     return [(file_path, cached_file(model_stub, file_path)) for file_path in file_paths]
 

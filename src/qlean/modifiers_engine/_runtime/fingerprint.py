@@ -34,15 +34,21 @@ def build_fingerprint(model_path: str, source_files, transform_cfg: dict,
             index_hash = hashlib.sha256(f.read()).hexdigest()
 
     # GPU count does not affect same-name shard contents or resume compatibility.
-    # Scoped maps and shard ownership determine which same-named scales are resolved.
     payload = {
         "source": source_meta,
         "transform_cfg": _normalize_cfg(transform_cfg),
         "dequant_map": dequant_id,
         "index_hash": index_hash,
-        "checkpoint_maps": checkpoint_maps,
-        "shard_owners": shard_owners,
     }
+    # Scoped maps and ownership determine which same-named scales are resolved.
+    # Flat root-only layouts hash like the legacy format to preserve resume compatibility.
+    has_nested = bool(checkpoint_maps) and any(scope for scope in checkpoint_maps)
+    has_nonroot_owner = bool(shard_owners) and any(
+        owner for owner in shard_owners.values()
+    )
+    if has_nested or has_nonroot_owner:
+        payload["checkpoint_maps"] = checkpoint_maps
+        payload["shard_owners"] = shard_owners
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return {
         "algorithm": "sha256:shard-engine-v1",

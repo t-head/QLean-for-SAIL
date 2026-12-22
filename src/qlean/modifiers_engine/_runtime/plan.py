@@ -528,7 +528,17 @@ def _generic_process_tensor(
         if len(plan.ops) == 1 and plan.ops[0][0] in ("copy", "passthrough_quant"):
             weight = ctx.get_tensor_cpu(name)
         else:
-            return _stream_row_wise_quant(ctx, name, weight, plan)
+            produced = _stream_row_wise_quant(ctx, name, weight, plan)
+            if verify_fn is not None:
+                try:
+                    if verify_accepts_search:
+                        verify_fn(plan.ops[0], weight, produced, ctx, file_name, name,
+                                  search=(plan.meta or {}).get("search"))
+                    else:
+                        verify_fn(plan.ops[0], weight, produced, ctx, file_name, name)
+                except Exception:
+                    logger.exception("[verify] verify_fn failed; skipping verification")
+            return produced
     op_cfg = _plan_op_cfg(plan, ctx)
     out = []
     for op in plan.ops:

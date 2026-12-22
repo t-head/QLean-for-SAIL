@@ -70,10 +70,10 @@ def _scope_quant_config_to_tensors(
 ) -> dict:
     scoped = deepcopy(quant_config)
     targets = set(tensor_names)
-    targets.update(
-        name.rsplit(".", 1)[0] if "." in name else name
-        for name in tensor_names
-    )
+    for name in tuple(targets):
+        while "." in name:
+            name = name.rsplit(".", 1)[0]
+            targets.add(name)
     targets.update(normalize_sglang_expert_ignore(list(targets), aliases))
     for key in (
         "ignore", "ignored_layers", "fp8_channelwise_layers", "fp8_blockwise_layers",
@@ -94,6 +94,19 @@ def _write_json(path: Path, data: dict) -> None:
         json.dump(data, f, indent=2, ensure_ascii=False, sort_keys=True)
 
 
+def _expert_dtype_paths(config: dict) -> list:
+    paths = []
+    for path, section in (((), config), (("text_config",), config.get("text_config"))):
+        if not isinstance(section, dict):
+            continue
+        if "expert_dtype" in section:
+            paths.append((*path, "expert_dtype"))
+        quant_config = section.get("quantization_config")
+        if isinstance(quant_config, dict) and "expert_dtype" in quant_config:
+            paths.append((*path, "quantization_config", "expert_dtype"))
+    return paths
+
+
 def finalize_checkpoint_configs(
     model_path: str,
     save_path: str,
@@ -104,6 +117,7 @@ def finalize_checkpoint_configs(
     write_quant_config: Callable[[str, dict], None],
     update_root_text_quant_config: bool = False,
     finalize_root_config: Optional[Callable[[str], None]] = None,
+    finalize_scope_config: Optional[Callable[[str, list], None]] = None,
     preserve_source_config: bool = False,
 ) -> None:
     """Write root and nested checkpoint configs from their own per-scope statistics."""
@@ -155,6 +169,7 @@ def finalize_checkpoint_configs(
         nested_file = target / scope / "config.json"
         with nested_file.open("r", encoding="utf-8") as f:
             nested_config = json.load(f)
+        nested_marker_paths = _expert_dtype_paths(nested_config)
         nested_text = nested_config.get("text_config")
         nested_text_quant = (
             isinstance(nested_text, dict) and "quantization_config" in nested_text
@@ -177,28 +192,26 @@ def finalize_checkpoint_configs(
                 if template is None:
                     template = root_quant
             if template is not None:
-                text_section["quantization_config"] = deepcopy(template)
+                template = deepcopy(template)
+                # Markers belong to each scope's own config and are finalized below.
+                template.pop("expert_dtype", None)
+                text_section["quantization_config"] = template
             else:
                 text_section.pop("quantization_config", None)
 
+        nested_aliases = sglang_expert_ignore_aliases(nested_config)
         for key in (None, "text_config"):
             section = nested_config if key is None else nested_config.get("text_config")
-            root_section = root_final if key is None else root_final.get("text_config")
             if not isinstance(section, dict):
                 continue
-            if isinstance(root_section, dict) and "expert_dtype" in root_section:
-                section["expert_dtype"] = root_section["expert_dtype"]
-            else:
-                section.pop("expert_dtype", None)
             quant_config = section.get("quantization_config")
-            if root_quant is not None and isinstance(quant_config, dict):
-                if "expert_dtype" in root_quant:
-                    quant_config["expert_dtype"] = root_quant["expert_dtype"]
             if isinstance(quant_config, dict):
                 section["quantization_config"] = _scope_quant_config_to_tensors(
-                    quant_config, output_map, expert_ignore_aliases,
+                    quant_config, output_map, nested_aliases,
                 )
         _write_json(nested_file, nested_config)
+        if finalize_scope_config is not None:
+            finalize_scope_config(str(nested_file), nested_marker_paths)
 
 
 def _default_finalize(save_path, stats, transform_cfg):
@@ -226,6 +239,7 @@ def run_engine(
     verify_dir: Optional[str] = None,
     checkpoint_maps: Optional[dict] = None,
     shard_owners: Optional[dict] = None,
+    shard_members: Optional[dict] = None,
 ) -> dict:
     """Maps use first-match, case-sensitive full-name globs; '*' spans dots, 're:' is unsupported."""
     spec = ShardRunSpec(
@@ -247,6 +261,7 @@ def run_engine(
         verify_dir=verify_dir,
         checkpoint_maps=checkpoint_maps,
         shard_owners=shard_owners,
+        shard_members=shard_members,
     )
     return ShardEngine().run(spec)
 

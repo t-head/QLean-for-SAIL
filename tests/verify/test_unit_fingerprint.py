@@ -103,6 +103,19 @@ def test_fingerprint_detects_scoped_map_and_owner_changes(fingerprint_case):
     assert changed_owner["hash"] != base["hash"]
 
 
+def test_flat_root_only_fingerprint_matches_legacy_hash(fingerprint_case):
+    case = fingerprint_case
+    legacy = _build(case)
+    flat = case.fp.build_fingerprint(
+        str(case.source), case.files, case.cfg, None, 1,
+        checkpoint_maps={"": case.weight_map},
+        shard_owners={name: "" for name in set(case.weight_map.values())},
+    )
+
+    assert flat == legacy
+    assert flat["algorithm"] == "sha256:shard-engine-v1"
+
+
 def test_fingerprint_detects_same_size_index_edit(fingerprint_case):
     case = fingerprint_case
     path = case.source / "model.safetensors.index.json"

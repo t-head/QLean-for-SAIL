@@ -185,6 +185,32 @@ def test_copy_necessary_files_skips_hidden_entries(tmp_path, tensor_factory):
     ]
 
 
+def test_hub_checkpoint_discovery_filters_recursive_and_hidden(monkeypatch):
+    from qlean.utils import weight_file
+
+    repo_files = [
+        "config.json", "model.safetensors",
+        "dspark/model-dspark.safetensors",
+        ".cache/cached.safetensors",
+        "dspark/.hidden/hidden.safetensors",
+    ]
+    monkeypatch.setattr(weight_file, "list_repo_files", lambda stub: repo_files)
+    monkeypatch.setattr(
+        weight_file, "cached_file", lambda stub, path: f"/cache/{path}")
+
+    recursive = weight_file.get_checkpoint_files("missing/repo-id-qlean-test")
+    assert [name for name, _ in recursive] == [
+        "config.json", "model.safetensors", "dspark/model-dspark.safetensors",
+    ]
+    assert [path for _, path in recursive] == [
+        "/cache/config.json", "/cache/model.safetensors",
+        "/cache/dspark/model-dspark.safetensors",
+    ]
+    top_only = weight_file.get_checkpoint_files(
+        "missing/repo-id-qlean-test", recursive=False)
+    assert [name for name, _ in top_only] == ["config.json", "model.safetensors"]
+
+
 def test_scale_scan_ignores_nested_shard_path(tmp_path, tensor_factory):
     from safetensors.torch import save_file
     from qlean.modifiers.utils import ensure_scales_in_weight_map

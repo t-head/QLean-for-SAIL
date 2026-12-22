@@ -76,6 +76,7 @@ class SourceLayout:
     shard_owners: dict
     source_files: list
     headers: dict
+    shard_members: dict = None
 
 
 def _index_shard_name(scope: str, file_name: str, index_path: Path) -> str:
@@ -111,6 +112,12 @@ def discover_source_layout(model_path: str) -> SourceLayout:
 
     checkpoint_maps = {scope: {} for scope in sorted(checkpoint_dirs)}
     shard_owners = {}
+    shard_members = {}
+
+    def declare_member(file_name: str, scope: str) -> None:
+        members = shard_members.setdefault(file_name, [])
+        if scope not in members:
+            members.append(scope)
 
     def declare_index(scope: str) -> None:
         directory = source / scope if scope else source
@@ -119,18 +126,18 @@ def discover_source_layout(model_path: str) -> SourceLayout:
             return
         for key, indexed_name in read_source_index(str(index_path)).items():
             file_name = _index_shard_name(scope, indexed_name, index_path)
-            owner = shard_owners.get(file_name)
-            if owner is not None and owner != scope:
-                # The root index is declared first and explicitly owns this shard.
-                continue
-            local_name = indexed_name
+            # Normalize local names such as "./model.safetensors" for header matching.
+            local_name = _index_shard_name("", indexed_name, index_path)
+            # The root index is declared first and owns shared physical shards, while
+            # nested indexes keep their own membership and tensor namespace.
+            shard_owners.setdefault(file_name, scope)
+            declare_member(file_name, scope)
             previous = checkpoint_maps[scope].get(key)
             if previous is not None and previous != local_name:
                 raise ValueError(
                     f"[source inspect] Duplicate tensor {key!r} in shards "
                     f"{previous!r} and {local_name!r} of checkpoint {scope!r}"
                 )
-            shard_owners[file_name] = scope
             checkpoint_maps[scope][key] = local_name
 
     declare_index("")
@@ -147,6 +154,7 @@ def discover_source_layout(model_path: str) -> SourceLayout:
             ]
             scope = max(candidates, key=len) if candidates else ""
             shard_owners[file_name] = scope
+        declare_member(file_name, scope)
         local_name = (
             file_name[len(scope) + 1:] if scope else file_name
         )
@@ -162,7 +170,7 @@ def discover_source_layout(model_path: str) -> SourceLayout:
                 )
             weight_map[key] = local_name
 
-    return SourceLayout(checkpoint_maps, shard_owners, source_files, headers)
+    return SourceLayout(checkpoint_maps, shard_owners, source_files, headers, shard_members)
 
 
 def inspect_source_regions(model_path: str, weight_map: dict, regions: list,
@@ -186,7 +194,7 @@ def inspect_source_regions(model_path: str, weight_map: dict, regions: list,
 
     for scope, scoped_map in checkpoint_maps.items():
         scoped_headers = {}
-        for key, file_name in scoped_map.items():
+        for file_name in sorted(set(scoped_map.values())):
             relative_name = f"{scope}/{file_name}" if scope else file_name
             path = os.path.join(model_path, relative_name)
             if not os.path.exists(path):

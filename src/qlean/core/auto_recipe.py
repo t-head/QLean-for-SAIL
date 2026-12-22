@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+import os
 from importlib.resources import files
 from pathlib import Path
 
@@ -34,6 +35,21 @@ ARCHITECTURE_PRESETS = {
 }
 
 
+def _source_shard_paths(model_path: str) -> list:
+    shards = []
+    source = Path(model_path)
+    for root, dirs, filenames in os.walk(source, followlinks=False):
+        root_path = Path(root)
+        dirs[:] = sorted(
+            name for name in dirs
+            if not name.startswith(".") and not (root_path / name).is_symlink()
+        )
+        for filename in filenames:
+            if not filename.startswith(".") and filename.endswith(".safetensors"):
+                shards.append(root_path / filename)
+    return sorted(shards)
+
+
 def build_auto_recipe(input_format: str, output_format: str, model_path: str,
                       architecture: str | None = None) -> dict:
     from qlean.modifiers_engine._runtime.region_router import (
@@ -62,7 +78,7 @@ def build_auto_recipe(input_format: str, output_format: str, model_path: str,
     ignore_region["match"] = ignore
 
     names = set()
-    for shard in sorted(Path(model_path).glob("*.safetensors")):
+    for shard in _source_shard_paths(model_path):
         with safe_open(shard, framework="pt", device="cpu") as handle:
             names.update(handle.keys())
     suffixes = CONSUMED_SOURCE_SUFFIXES[src] or _ENGINE_DEFAULT_SCALE_SUFFIXES

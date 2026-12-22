@@ -205,3 +205,28 @@ def test_finite_large_input_uses_stable_mse_without_uninitialized_scale():
         scale, expected_scale.reshape(1, 1).float(), rtol=0, atol=0,
     )
     assert torch.isfinite(codes.float()).all()
+
+
+def test_large_input_with_refine_keeps_finite_scale_and_absmax_bound():
+    import torch
+    from qlean.modifiers.utils import fp8_channel_weight_quant_mse
+
+    weight = torch.tensor([
+        [1e38, 3e37, -2e37, 1e36],
+        [8.0, 1.0, -2.0, 0.5],
+    ], dtype=torch.float32)
+    codes, scale = fp8_channel_weight_quant_mse(
+        weight, 224.0, 448.0, 16.0, refine_step=4.0,
+    )
+
+    assert torch.isfinite(scale).all() and (scale > 0).all()
+    mse = (weight.double() - codes.double() * scale.double()).square().mean(dim=1)
+    abs_scale = torch.clamp(
+        weight.abs().max(dim=1, keepdim=True)[0] / 448.0,
+        min=torch.finfo(torch.float32).eps,
+    )
+    abs_codes = torch.clamp(weight / abs_scale, -448, 448).to(torch.float8_e4m3fn)
+    baseline = (
+        weight.double() - abs_codes.double() * abs_scale.double()
+    ).square().mean(dim=1)
+    assert (mse <= baseline).all()

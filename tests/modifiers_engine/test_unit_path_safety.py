@@ -148,6 +148,38 @@ def test_cleanup_never_follows_output_symlinks(tmp_path):
     assert not (output / "qlean_verify").exists()
 
 
+def test_cleanup_removes_stale_nested_indexes_and_skips_hidden(tmp_path):
+    from qlean.modifiers_engine._runtime import engine
+
+    source = tmp_path / "source"
+    source.mkdir()
+    sentinel = source / "weights.safetensors"
+    sentinel.write_bytes(b"source-must-not-change")
+    output = tmp_path / "output"
+    (output / "draft").mkdir(parents=True)
+    (output / ".cache").mkdir()
+    (output / "draft" / "model.safetensors.index.json").write_text("{}")
+    (output / "model.safetensors.index.json").write_text("{}")
+    stale = output / "draft" / "stale.safetensors"
+    stale.write_bytes(b"stale")
+    hidden = output / ".hidden.safetensors"
+    hidden.write_bytes(b"hidden")
+    cached = output / ".cache" / "cached.safetensors"
+    cached.write_bytes(b"cached")
+    (output / "linked-source").symlink_to(source, target_is_directory=True)
+
+    assert engine._existing_outputs(str(output)) == [str(stale)]
+    engine._clean_outputs(str(output))
+
+    assert sentinel.read_bytes() == b"source-must-not-change"
+    assert not stale.exists()
+    assert not (output / "draft" / "model.safetensors.index.json").exists()
+    assert not (output / "model.safetensors.index.json").exists()
+    assert hidden.exists()
+    assert cached.exists()
+    assert (output / "linked-source").is_symlink()
+
+
 def test_source_discovery_and_asset_copy_skip_hidden_entries(tmp_path):
     import torch
     from safetensors.torch import save_file
@@ -179,3 +211,23 @@ def test_source_discovery_and_asset_copy_skip_hidden_entries(tmp_path):
         for path in output.rglob("*") if path.is_file()
     )
     assert copied == ["draft/config.json", "tokenizer.json"]
+
+
+def test_source_index_normalizes_dot_prefixed_shard_names(tmp_path):
+    import json
+
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"shared.weight": torch.ones(1, 1)}, str(source / "model.safetensors"))
+    (source / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"shared.weight": "./model.safetensors"},
+    }))
+
+    layout = discover_source_layout(str(source))
+
+    assert layout.checkpoint_maps == {"": {"shared.weight": "model.safetensors"}}
+    assert layout.shard_members == {"model.safetensors": [""]}

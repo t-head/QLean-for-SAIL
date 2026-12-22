@@ -441,3 +441,124 @@ def test_shard_switch_and_retry_overwrite_instead_of_append(verify_case):
     assert len(_rows(case)) == 1
     assert len(_rows(case, "b.safetensors")) == 1
     assert case.ctx.stats == {"verify_rows": 1}
+
+
+@pytest.mark.parametrize("scale_value", [0.0, -1.0], ids=["zero", "negative"])
+def test_fp8_mse_nonpositive_scale_records_violation(verify_case, scale_value):
+    import torch
+
+    case = verify_case
+    case.ctx.transform_cfg["scale_search"] = "mse"
+    case.weight = torch.zeros((2, 32), dtype=torch.float32)
+    raw = torch.zeros((2, 32), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scale = torch.full((2, 1), scale_value, dtype=torch.float32)
+    case.produced = [("x.weight", raw), ("x.weight_scale", scale)]
+
+    _emit(case, ("quant", "x.weight", "FP8_DYNAMIC"))
+
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["quant_mode"] == "fp8"
+    assert row["status"] == "violation"
+    assert row["violations"] == "2"
+    assert row["detail"] == "nonpositive_scales=2"
+    assert case.ctx.stats == {"verify_rows": 1}
+
+
+@pytest.mark.parametrize("damage_row", [None, 0, 2], ids=["valid", "damage-first", "damage-late"])
+def test_fp8_mse_scale_state_checks_all_chunks(verify_case, monkeypatch, damage_row):
+    import torch
+
+    case = verify_case
+    monkeypatch.setattr(case.v, "VERIFY_CHUNK_ELEMS", 32)
+    case.ctx.transform_cfg["scale_search"] = "mse"
+    weight = torch.zeros((4, 32), dtype=torch.float32)
+    weight[:, 0] = torch.tensor([448.0, -896.0, 224.0, -112.0], dtype=torch.float32)
+    raw = torch.zeros((4, 32), dtype=torch.uint8)
+    raw[:, 0] = torch.tensor([0x7E, 0xFE, 0x7E, 0xFE], dtype=torch.uint8)
+    raw = raw.view(torch.float8_e4m3fn)
+    scale = (weight.abs().max(dim=1, keepdim=True)[0] / 448.0).float()
+    if damage_row is not None:
+        scale[damage_row] *= 2
+    case.weight = weight
+    case.produced = [("x.weight", raw), ("x.weight_scale", scale)]
+
+    _emit(case, ("quant", "x.weight", "FP8_DYNAMIC"))
+
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["numel"] == "128"
+    assert row["status"] == ("skipped_fp8_nonabsmax" if damage_row is not None else "ok")
+    assert case.ctx.stats == {"verify_rows": 1}
+
+
+def test_streamed_lazy_weight_records_skip_row(verify_case):
+    from qlean.modifiers_engine._runtime.context import LazyWeight
+
+    case = verify_case
+    weight = LazyWeight("x.weight", [4, 64], "F8_E4M3", 2)
+
+    case.v.verify_op(
+        ("quant", "x.weight", "FP8_DYNAMIC"), weight, [], case.ctx,
+        "a.safetensors", "x.weight", out_dir=str(case.directory),
+    )
+
+    row, = _rows(case)
+    assert row == {
+        "tensor_name": "x.weight", "out_name": "x.weight", "op_kind": "quant",
+        "scheme": "FP8_DYNAMIC", "quant_mode": "fp8", "numel": "256",
+        "violations": "-1", "boundary": "-1", "max_over_ratio": "-1",
+        "status": "skipped_streamed", "detail": "",
+    }
+    assert case.ctx.stats == {"verify_rows": 1}
+    case.v.close_writer()
+    case.v.write_verify_summary(
+        str(case.directory), [("a.safetensors", "unused")], case.ctx.stats,
+    )
+    info = json.loads((case.directory / "verify_run_info.json").read_text())
+    assert info["by_scheme_status"] == {"FP8_DYNAMIC|skipped_streamed": 1}
+    assert info["cross_check"] == {
+        "stats_verify_rows": 1, "stats_verify_errors": 0,
+        "rows_match": True, "errors_match": True,
+    }
+    with (case.directory / "verify_summary.csv").open(newline="", encoding="utf-8") as handle:
+        summary, = csv.DictReader(handle)
+    assert summary["skipped"] == "1" and summary["violation"] == "0"
+
+
+def test_streamed_chunk_path_calls_verify_and_records_skip(verify_case, monkeypatch):
+    import torch
+    from functools import partial
+    from qlean.modifiers_engine._runtime import plan as plan_module
+    from qlean.modifiers_engine._runtime.context import LazyWeight
+    from qlean.modifiers_engine._runtime.plan import make_hooks
+    from qlean.modifiers_engine._runtime.region_router import spec_plan_fn
+
+    case = verify_case
+    _SEARCH_VERIFY_CALLS.clear()
+    case.ctx.transform_cfg = dict(_REGION_CFG)
+    produced = [
+        ("x.weight", torch.zeros((4, 64), dtype=torch.float8_e4m3fn)),
+        ("x.weight_scale", torch.ones((4, 1), dtype=torch.float32)),
+    ]
+    monkeypatch.setattr(
+        plan_module, "_stream_row_wise_quant", lambda ctx, name, weight, plan: produced,
+    )
+    process, _ = make_hooks(
+        spec_plan_fn, verify=partial(_search_verify, out_dir=str(case.directory)),
+    )
+    weight = LazyWeight("x.weight", [4, 64], "F8_E4M3", 2)
+
+    result = process(case.ctx, "a.safetensors", "x.weight", weight)
+
+    assert result == produced
+    assert _SEARCH_VERIFY_CALLS == [{
+        "scale_search": "mse", "mse_divisor_min": 224.0,
+        "mse_divisor_max": 448.0, "mse_divisor_step": 8.0,
+    }]
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["quant_mode"] == "fp8"
+    assert row["numel"] == "256"
+    assert row["status"] == "skipped_streamed"
+    assert case.ctx.stats == {"verify_rows": 1}

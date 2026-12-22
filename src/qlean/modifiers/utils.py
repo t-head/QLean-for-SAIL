@@ -147,25 +147,33 @@ def _fp8_mse_divisor_search(
         torch.full_like(abs_max, divisors[0]) if refine_step is not None else None
     )
 
+    # Choose the scoring precision once per input instead of syncing on every candidate.
+    f32_max = torch.finfo(torch.float32).max
+    qmax_abs = max(abs(float(qmin)), abs(float(qmax)))
+    abs_max_d = abs_max.double()
+    min_divisor = float(divisor_min)
+    max_ref_scale = (abs_max_d / min_divisor if min_divisor > 0
+                     else torch.full_like(abs_max_d, float("inf")))
+    max_scale = torch.clamp(max_ref_scale, min=float(eps))
+    worst_square = (
+        (abs_max_d + qmax_abs * max_scale).square() * groups.shape[1]
+    )
+    use_stable = bool(
+        (torch.isnan(worst_square) | (worst_square > float(f32_max))).any().item()
+    )
+
     def score(divisor):
         scale = torch.clamp(abs_max / divisor, min=eps)
         scale_expanded = scale.unsqueeze(1)
         quantized = torch.clamp(groups / scale_expanded, qmin, qmax).to(qtype)
-        dequantized = quantized.float() * scale_expanded
-        error = groups - dequantized
-        mse = (error ** 2).mean(dim=1).double()
-        overflow = ~torch.isfinite(mse)
-        if overflow.any():
-            # Preserve the float32 fast path for ordinary values, but do not let
-            # finite large inputs turn every candidate into an inf/inf tie.
-            stable_dequantized = (
-                quantized.float()[overflow].double()
-                * scale_expanded[overflow].double()
-            )
-            stable_error = groups[overflow].double() - stable_dequantized
-            stable_mse = stable_error.square().mean(dim=1)
-            mse = mse.clone()
-            mse[overflow] = stable_mse
+        if use_stable:
+            dequantized = quantized.float().double() * scale_expanded.double()
+            error = groups.double() - dequantized
+            mse = error.square().mean(dim=1)
+        else:
+            dequantized = quantized.float() * scale_expanded
+            error = groups - dequantized
+            mse = (error ** 2).mean(dim=1).double()
         return mse, scale
 
     for divisor in divisors:

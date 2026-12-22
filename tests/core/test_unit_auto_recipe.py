@@ -63,6 +63,28 @@ def test_zero_hit_regions_and_or_patterns_are_pruned(auto_case):
     assert spec_plan_fn("model.proj.bias", [2], cfg).ops == [("copy", "model.proj.bias")]
 
 
+def test_auto_recipe_discovers_nested_shards_and_skips_hidden(auto_case, tensor_factory):
+    from safetensors.torch import save_file
+    from qlean.core import auto_recipe
+
+    source = auto_case.source
+    (source / "draft").mkdir()
+    (source / ".cache").mkdir()
+    save_file({"counter": tensor_factory((2, 4))}, str(source / "a.safetensors"))
+    save_file({"model.proj.weight": tensor_factory((2, 4))},
+              str(source / "draft" / "nested.safetensors"))
+    save_file({"lm_head.weight": tensor_factory((2, 4))},
+              str(source / ".cache" / "cached.safetensors"))
+
+    recipe = auto_recipe.build_auto_recipe("BF16", "INT8_W8A8", str(source))
+    params = recipe["quant_stage"]["quant_modifiers"]["GeneralQuantEngineModifier"]
+
+    assert params["regions"] == [
+        {"name": "weights", "match": ["*.weight"], "src": "bf16", "dst": "W8A8"},
+        {"name": "fallback", "match": "*"},
+    ]
+
+
 def test_fallback_is_retained_without_weight_hits(auto_case):
     params = auto_case.build(["counter"])
     assert params["regions"] == [{"name": "fallback", "match": "*"}]

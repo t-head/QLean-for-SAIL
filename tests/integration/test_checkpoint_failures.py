@@ -27,6 +27,11 @@ def _record_scope_stats(ctx, file_name, weight_name, weight):
     return [(weight_name, weight)]
 
 
+def _record_shared_stats(ctx, file_name, weight_name, weight):
+    ctx.append("seen_tensors", weight_name)
+    return [(weight_name, weight)]
+
+
 def _copy_expected_keys(src_meta, cfg, *, weight_map=None):
     return list(src_meta)
 
@@ -372,9 +377,9 @@ def test_nested_checkpoint_metadata_follows_final_output(tmp_path):
 
     nested = json.loads((output / "draft" / "config.json").read_text())
     assert nested["architectures"] == ["DraftModel"]
-    assert nested["expert_dtype"] == "int4"
+    assert nested["expert_dtype"] == "fp8"
     assert nested["text_config"]["hidden_size"] == 8
-    assert nested["text_config"]["expert_dtype"] == "int4"
+    assert "expert_dtype" not in nested["text_config"]
     scoped_quant = {
         **final_quant,
         "ignore": ["draft"],
@@ -810,3 +815,236 @@ def test_engine_keeps_root_and_nested_tensor_namespaces_separate(tmp_path):
         assert handle.get_tensor("shared.weight").item() == 1
     with safe_open(str(output / "draft" / "nested.safetensors"), framework="pt") as handle:
         assert handle.get_tensor("shared.weight").item() == 2
+
+
+def test_scope_quant_config_keeps_all_dotted_ancestors():
+    from qlean.modifiers_engine._runtime.run_engine import _scope_quant_config_to_tensors
+
+    quant = {
+        "fp8_channelwise_layers": [
+            "model.experts.0.gate_proj", "model.experts", "model.experts.0",
+            "model", "model.other",
+        ],
+        "ignore": ["model.experts.0.gate_proj", "model.other"],
+    }
+
+    scoped = _scope_quant_config_to_tensors(
+        quant, ["model.experts.0.gate_proj.weight"],
+    )
+
+    assert scoped["fp8_channelwise_layers"] == [
+        "model.experts.0.gate_proj", "model.experts", "model.experts.0", "model",
+    ]
+    assert scoped["ignore"] == ["model.experts.0.gate_proj"]
+    assert quant["ignore"] == ["model.experts.0.gate_proj", "model.other"]
+
+    generator_scoped = _scope_quant_config_to_tensors(
+        quant, (name for name in ["model.experts.0.gate_proj.weight"]),
+    )
+    assert generator_scoped == scoped
+
+
+def test_finalizer_preserves_each_scope_expert_dtype_markers(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import finalize_checkpoint_configs
+
+    for root_markers, nested_markers, expected_paths in [
+        (False, True, [("expert_dtype",), ("text_config", "expert_dtype")]),
+        (True, False, []),
+    ]:
+        case = tmp_path / f"root{int(root_markers)}-nested{int(nested_markers)}"
+        source = case / "source"
+        draft = source / "draft"
+        draft.mkdir(parents=True)
+        output = case / "output"
+        (output / "draft").mkdir(parents=True)
+        save_file({"draft.weight": torch.ones(1, 1)}, str(draft / "model.safetensors"))
+        (draft / "config.json").write_text("{}")
+        (draft / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {"draft.weight": "model.safetensors"},
+        }))
+        root_config = {"model_type": "mixtral"}
+        if root_markers:
+            root_config.update({
+                "expert_dtype": "int4",
+                "text_config": {"expert_dtype": "int4"},
+            })
+        nested_config = {
+            "model_type": "minimax_m3_vl",
+            "quantization_config": {"quant_method": "source"},
+            "text_config": {
+                "hidden_size": 8,
+                "quantization_config": {"quant_method": "source"},
+            },
+        }
+        if nested_markers:
+            nested_config["expert_dtype"] = "fp8"
+            nested_config["text_config"]["expert_dtype"] = "bf16"
+        (output / "draft" / "config.json").write_text(json.dumps(nested_config))
+        scope_calls = []
+
+        def write_quant_config(config_file, stats):
+            path = Path(config_file)
+            config = json.loads(path.read_text())
+            config["quantization_config"] = {
+                "quant_method": "compressed-tensors", "ignore": ["draft"],
+            }
+            path.write_text(json.dumps(config))
+
+        finalize_checkpoint_configs(
+            str(source), str(output), root_config,
+            stats_by_scope={"": {}, "draft": {}},
+            weight_maps_by_scope={
+                "": {}, "draft": {"draft.weight": "model.safetensors"},
+            },
+            write_quant_config=write_quant_config,
+            finalize_scope_config=lambda config_file, paths: scope_calls.append(
+                (config_file, list(paths))),
+        )
+
+        assert scope_calls == [(str(output / "draft" / "config.json"), expected_paths)]
+        nested = json.loads((output / "draft" / "config.json").read_text())
+        if nested_markers:
+            assert nested["expert_dtype"] == "fp8"
+            assert nested["text_config"]["expert_dtype"] == "bf16"
+        else:
+            assert "expert_dtype" not in nested
+            assert "expert_dtype" not in nested["text_config"]
+        root = json.loads((output / "config.json").read_text())
+        if root_markers:
+            assert root["expert_dtype"] == "int4"
+            assert root["text_config"]["expert_dtype"] == "int4"
+        else:
+            assert "expert_dtype" not in root
+            assert "expert_dtype" not in root.get("text_config", {})
+
+
+def test_nested_quant_config_uses_nested_expert_aliases(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import finalize_checkpoint_configs
+
+    prefix = "language_model.model.layers.58.block_sparse_moe.experts.0"
+    tensor = f"{prefix}.w1.weight"
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output = tmp_path / "output"
+    (output / "draft").mkdir(parents=True)
+    (source / "config.json").write_text(json.dumps({"model_type": "mixtral"}))
+    save_file({tensor: torch.ones((2, 2))}, str(draft / "model.safetensors"))
+    (draft / "config.json").write_text(json.dumps({"model_type": "minimax_m3_vl"}))
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {tensor: "model.safetensors"},
+    }))
+    (output / "draft" / "config.json").write_text(json.dumps({
+        "model_type": "minimax_m3_vl",
+        "text_config": {
+            "hidden_size": 8,
+            "quantization_config": {"quant_method": "source"},
+        },
+    }))
+
+    def write_quant_config(config_file, stats):
+        path = Path(config_file)
+        config = json.loads(path.read_text())
+        config["quantization_config"] = {
+            "quant_method": "compressed-tensors",
+            "ignore": [f"{prefix}.gate_proj", "model.keep"],
+        }
+        path.write_text(json.dumps(config))
+
+    finalize_checkpoint_configs(
+        str(source), str(output), {"model_type": "mixtral"},
+        stats_by_scope={"": {}, "draft": {}},
+        weight_maps_by_scope={"": {}, "draft": {tensor: "model.safetensors"}},
+        write_quant_config=write_quant_config,
+        update_root_text_quant_config=True,
+    )
+
+    nested = json.loads((output / "draft" / "config.json").read_text())
+    assert nested["model_type"] == "minimax_m3_vl"
+    assert nested["quantization_config"]["ignore"] == [f"{prefix}.gate_proj"]
+    assert nested["text_config"]["quantization_config"]["ignore"] == [
+        f"{prefix}.gate_proj",
+    ]
+    root = json.loads((output / "config.json").read_text())
+    assert root["quantization_config"]["ignore"] == []
+
+
+def test_shared_physical_shard_updates_all_members_once(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import run_engine
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output = tmp_path / "output"
+    save_file({"root.weight": torch.ones(1, 1)}, str(source / "root.safetensors"))
+    save_file({"shared.weight": torch.ones(1, 1)}, str(draft / "shared.safetensors"))
+    save_file({"extra.weight": torch.ones(1, 1)}, str(draft / "extra.safetensors"))
+    (source / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {
+            "shared.weight": "draft/shared.safetensors",
+            "root.weight": "root.safetensors",
+        },
+    }))
+    (draft / "config.json").write_text("{}")
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {
+            "shared.weight": "shared.safetensors",
+            "extra.weight": "extra.safetensors",
+        },
+    }))
+    layout = discover_source_layout(str(source))
+
+    assert layout.shard_owners["draft/shared.safetensors"] == ""
+    assert layout.shard_members["draft/shared.safetensors"] == ["", "draft"]
+    result = run_engine(
+        str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+        process_tensor=_record_shared_stats, expected_output_keys=_copy_expected_keys,
+        transform_cfg={}, num_gpus=1, resume=False, force_rerun=True,
+        checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+        shard_members=layout.shard_members,
+    )
+
+    assert sorted(result["seen_tensors"]) == [
+        "extra.weight", "root.weight", "shared.weight",
+    ]
+    assert result.weight_maps_by_scope == {
+        "": {
+            "shared.weight": "draft/shared.safetensors",
+            "root.weight": "root.safetensors",
+        },
+        "draft": {
+            "shared.weight": "shared.safetensors",
+            "extra.weight": "extra.safetensors",
+        },
+    }
+    assert sorted(result.stats_by_scope[""]["seen_tensors"]) == [
+        "root.weight", "shared.weight",
+    ]
+    assert sorted(result.stats_by_scope["draft"]["seen_tensors"]) == [
+        "extra.weight", "shared.weight",
+    ]
+    assert json.loads((output / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ] == result.weight_maps_by_scope[""]
+    assert json.loads((output / "draft" / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ] == result.weight_maps_by_scope["draft"]
+
+    resumed = run_engine(
+        str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+        process_tensor=_record_shared_stats, expected_output_keys=_copy_expected_keys,
+        transform_cfg={}, num_gpus=1, resume=True, force_rerun=False,
+        checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+        shard_members=layout.shard_members,
+    )
+    assert resumed.get("resumed_shards") == 3
+    assert sorted(resumed["seen_tensors"]) == sorted(result["seen_tensors"])
+    assert resumed.stats_by_scope == result.stats_by_scope
+    assert resumed.weight_maps_by_scope == result.weight_maps_by_scope

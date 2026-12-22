@@ -294,6 +294,7 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             verify_dir=verify_dir,
             checkpoint_maps=layout.checkpoint_maps,
             shard_owners=layout.shard_owners,
+            shard_members=getattr(layout, "shard_members", None),
         )
 
         stats = result
@@ -309,6 +310,8 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             update_root_text_quant_config=update_text_quant_config,
             finalize_root_config=lambda config_file: self._update_expert_dtype(
                 config_file, expert_dtype_paths),
+            finalize_scope_config=lambda config_file, paths: self._update_expert_dtype(
+                config_file, paths),
             preserve_source_config=preserve_source_config,
         )
         if verify_dir is not None:

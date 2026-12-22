@@ -257,13 +257,13 @@ def test_fp8_channel_mse_two_stage_end_to_end(checkpoint_factory, build_conversi
     conversion = build_conversion(case, custom_recipe=recipe)
     conversion.compressor.post_train(OtherArguments())
     tensors = _read_outputs(case)
+    assert seen.get("refine_step") == 0.25
 
     reference = source.reference.float()
     cfg = dict(scale_search="mse", mse_refine_step=0.25, **grid)
     qw, qs = weight_quant(reference, "FP8_DYNAMIC", cfg)
     assert torch.equal(_bytes(tensors["x.weight"]), _bytes(qw))
     assert torch.equal(_bytes(tensors["x.weight_scale"]), _bytes(qs))
-    assert seen.get("refine_step") == 0.25
     _assert_compressed(json.loads((case.output / "config.json").read_text()), "FP8_DYNAMIC")
     _assert_bound_check(case, "FP8_DYNAMIC", "skipped_fp8_nonabsmax")
 

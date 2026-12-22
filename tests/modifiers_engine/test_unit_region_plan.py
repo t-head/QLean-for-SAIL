@@ -366,3 +366,43 @@ def test_unrouted_dspark_quantized_weight_fails_before_execution(tmp_path):
     with pytest.raises(ValueError, match="falls into src=bf16 region 'fallback'") as error:
         inspect_source_regions(str(tmp_path), {}, [{"name": "fallback", "match": "*"}])
     assert name in str(error.value)
+
+
+def test_source_region_inspection_reads_unique_shard_once(tmp_path, monkeypatch):
+    import os
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime import source_inspect
+
+    save_file({
+        "model.proj.weight": torch.ones((2, 4)),
+        "model.proj.bias": torch.zeros((4,)),
+    }, str(tmp_path / "a.safetensors"))
+    calls = []
+    exists = os.path.exists
+
+    def counted_exists(path):
+        calls.append(path)
+        return exists(path)
+
+    monkeypatch.setattr(
+        source_inspect, "os",
+        SimpleNamespace(path=SimpleNamespace(exists=counted_exists, join=os.path.join)),
+    )
+    regions = [
+        {"name": "weights", "match": "*.weight", "src": "bf16", "dst": "W8A8"},
+        {"name": "fallback", "match": "*"},
+    ]
+
+    stats = source_inspect.inspect_source_regions(
+        str(tmp_path), {}, regions,
+        checkpoint_maps={"": {
+            "model.proj.weight": "a.safetensors",
+            "model.proj.bias": "a.safetensors",
+        }},
+        headers={},
+    )
+
+    assert stats["weights"]["count"] == 1
+    assert stats["fallback"]["count"] == 1
+    assert calls == [str(tmp_path / "a.safetensors")]
