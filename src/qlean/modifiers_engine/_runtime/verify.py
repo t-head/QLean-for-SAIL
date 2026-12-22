@@ -178,6 +178,14 @@ def _bound_check_chunked(w_ref, qw, qs, quant_mode: str, dequant_fn) -> dict:
 
 def _fp8_mse_scale_state(w_ref, qw, qs):
     rows, cols = w_ref.shape
+    if tuple(qw.shape) != (rows, cols):
+        raise ValueError(
+            f"FP8 weight shape {tuple(qw.shape)} does not match reference {(rows, cols)}"
+        )
+    if tuple(qs.shape) != (rows, 1):
+        raise ValueError(
+            f"FP8 per-row scale shape {tuple(qs.shape)} does not match expected {(rows, 1)}"
+        )
     step = max(1, VERIFY_CHUNK_ELEMS // max(1, cols))
     eps = torch.finfo(torch.float32).eps
     all_finite = True

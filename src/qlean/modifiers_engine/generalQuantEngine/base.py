@@ -40,6 +40,7 @@ from qlean.modifiers_engine._runtime.run_engine import (
     finalize_checkpoint_configs,
 )
 from qlean.modifiers_engine._runtime.source_inspect import (
+    config_hidden_size,
     discover_source_layout,
     inspect_source_regions,
     read_source_index,
@@ -214,9 +215,7 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             extra_map = read_source_index(self.extra_source_index)
             weight_map.update(extra_map)
 
-        hidden = self.hidden_size or (
-            config["text_config"]["hidden_size"] if "text_config" in config
-            else config.get("hidden_size"))
+        hidden = self.hidden_size if self.hidden_size is not None else config_hidden_size(config)
         transform_cfg = {
             "_regions": self.regions,
             "hidden_size": hidden,
@@ -224,6 +223,19 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             "nvfp4_group_size": self.nvfp4_group_size,
             "dequant_block_size": self.dequant_block_size,
         }
+        hidden_by_scope = {}
+        for scope in sorted(scope for scope in layout.checkpoint_maps if scope):
+            if self.hidden_size is not None:
+                hidden_by_scope[scope] = self.hidden_size
+                continue
+            scope_config_file = os.path.join(state.model.path, scope, "config.json")
+            with open(scope_config_file, "r", encoding="utf-8") as f:
+                scope_config = json.load(f)
+            scope_hidden = config_hidden_size(scope_config)
+            if scope_hidden is not None:
+                hidden_by_scope[scope] = scope_hidden
+        if hidden_by_scope:
+            transform_cfg["hidden_size_by_scope"] = hidden_by_scope
         # Omit defaults to preserve existing recipe fingerprints.
         if self.scale_naming != "underscore":
             transform_cfg["scale_naming"] = self.scale_naming

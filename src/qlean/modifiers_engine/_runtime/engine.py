@@ -67,6 +67,7 @@ from qlean.modifiers_engine._runtime.scale_utils import (
     SCALE_RULES_BY_KIND,
     find_scale_name,
 )
+from qlean.modifiers_engine._runtime.source_inspect import config_hidden_size
 from qlean.modifiers_engine._runtime.verify import close_writer, sidecar_path
 from qlean.modifiers_engine._runtime.fingerprint import (
     build_fingerprint,
@@ -228,6 +229,32 @@ def _scope_local_name(file_name: str, scope: str) -> str:
     return file_name[len(prefix):] if file_name.startswith(prefix) else file_name
 
 
+def _nested_checkpoint_hidden_size(model_path: str, scope: str):
+    if not scope or not model_path:
+        return None
+    config_file = os.path.join(model_path, scope, "config.json")
+    try:
+        with open(config_file, "r", encoding="utf-8") as f:
+            config = json.load(f)
+    except FileNotFoundError:
+        return None
+    return config_hidden_size(config)
+
+
+def _scope_transform_cfg(spec: ShardRunSpec, scope: str) -> dict:
+    cfg = spec.transform_cfg
+    if not scope:
+        return cfg
+    hidden_by_scope = cfg.get("hidden_size_by_scope")
+    if isinstance(hidden_by_scope, dict) and scope in hidden_by_scope:
+        hidden = hidden_by_scope[scope]
+    else:
+        hidden = _nested_checkpoint_hidden_size(spec.model_path, scope)
+    if hidden is None or hidden == cfg.get("hidden_size"):
+        return cfg
+    return {**cfg, "hidden_size": hidden}
+
+
 def _scope_physical_name(scope: str, local_name: str) -> str:
     relative = os.path.join(scope, local_name) if scope else local_name
     return os.path.normpath(relative).replace(os.sep, "/")
@@ -375,7 +402,7 @@ def _member_output_keys(spec: ShardRunSpec, scope: str, file_name: str,
     if _expected_keys_accepts_weight_map(spec.expected_output_keys):
         kwargs["weight_map"] = scoped_map
     expected = set(spec.expected_output_keys(
-        scoped_meta, spec.transform_cfg, **kwargs))
+        scoped_meta, _scope_transform_cfg(spec, scope), **kwargs))
     return expected & set(actual_keys)
 
 
@@ -699,6 +726,7 @@ def _process_shards(rank: int, device_index: int, files: list,
     checkpoint_weight_maps: dict = {}
     checkpoint_stats: dict = {}
     totals: dict = {}
+    scope_cfgs: dict = {}
 
     write_thread: Optional[Thread] = None
     write_exc: list = []
@@ -719,6 +747,10 @@ def _process_shards(rank: int, device_index: int, files: list,
             logger.info(f"[rank{rank}] Processing {n} shards (device={device})")
         for i, (file_name, resolved_path) in enumerate(files):
             scope = _shard_scope(spec, file_name)
+            scope_cfg = scope_cfgs.get(scope)
+            if scope_cfg is None:
+                scope_cfg = _scope_transform_cfg(spec, scope)
+                scope_cfgs[scope] = scope_cfg
             members = _shard_members(spec, file_name)
             shard_weight_map = _shard_weight_map(spec, file_name)
             local_name = _scope_local_name(file_name, scope)
@@ -731,6 +763,7 @@ def _process_shards(rank: int, device_index: int, files: list,
                     resolved_path, out_path, file_name, spec,
                     weight_map=shard_weight_map, local_name=local_name,
                     include_scope_stats=len(members) > 1,
+                    transform_cfg=scope_cfg,
                 )
                 if resumed is not None:
                     if len(members) > 1:
@@ -783,6 +816,7 @@ def _process_shards(rank: int, device_index: int, files: list,
             ctx.stats = {}
             ctx.key_stats = {}
             ctx.weight_map = shard_weight_map
+            ctx.transform_cfg = scope_cfg
             ctx.weight_map_root = os.path.join(spec.model_path, scope)
             ctx._pending_local_name = local_name
             new_state_dict = _process_one_shard(ctx, spec, file_name, resolved_path)
@@ -794,7 +828,7 @@ def _process_shards(rank: int, device_index: int, files: list,
             if _expected_keys_accepts_weight_map(spec.expected_output_keys):
                 _ek_kwargs["weight_map"] = shard_weight_map
             _expected = set(spec.expected_output_keys(
-                _src_meta, spec.transform_cfg, **_ek_kwargs))
+                _src_meta, scope_cfg, **_ek_kwargs))
             _actual = set(new_state_dict.keys())
             if _actual != _expected:
                 _missing = sorted(_expected - _actual)
@@ -886,7 +920,7 @@ def _process_one_shard(ctx: ShardContext, spec: ShardRunSpec,
             if spec.lazy_input is not None:
                 sl = f.get_slice(weight_name)
                 shape = list(sl.get_shape())
-                if spec.lazy_input(weight_name, shape, spec.transform_cfg,
+                if spec.lazy_input(weight_name, shape, ctx.transform_cfg,
                                    weight_map=ctx.weight_map):
                     lazy = LazyWeight(weight_name, shape, sl.get_dtype(), chunk_rows=0)
                     for out_name, tensor in spec.process_tensor(
@@ -959,7 +993,8 @@ def _count_sidecar_rows(csv_path: str) -> int:
 def _try_resume_shard(src_path: str, out_path: str, file_name: str,
                       spec: ShardRunSpec, weight_map: Optional[dict] = None,
                       local_name: Optional[str] = None,
-                      include_scope_stats: bool = False) -> Optional[tuple]:
+                      include_scope_stats: bool = False,
+                      transform_cfg: Optional[dict] = None) -> Optional[tuple]:
     if not os.path.exists(out_path):
         return None
     try:
@@ -978,8 +1013,10 @@ def _try_resume_shard(src_path: str, out_path: str, file_name: str,
         ek_kwargs = {}
         if _expected_keys_accepts_weight_map(spec.expected_output_keys):
             ek_kwargs["weight_map"] = weight_map or spec.weight_map
+        if transform_cfg is None:
+            transform_cfg = _scope_transform_cfg(spec, _shard_scope(spec, file_name))
         expected = set(spec.expected_output_keys(
-            src_meta, spec.transform_cfg, **ek_kwargs))
+            src_meta, transform_cfg, **ek_kwargs))
 
         with safe_open(out_path, framework="pt") as o:
             if set(o.keys()) != expected:

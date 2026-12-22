@@ -104,6 +104,16 @@ def _associated_aux_keys(weight_name: str, header: dict) -> list:
     return found
 
 
+def config_hidden_size(config: dict):
+    """Effective hidden size from a checkpoint config; text_config wins when present."""
+    if not isinstance(config, dict):
+        return None
+    text_config = config.get("text_config")
+    if isinstance(text_config, dict) and text_config.get("hidden_size") is not None:
+        return text_config["hidden_size"]
+    return config.get("hidden_size")
+
+
 @dataclass
 class SourceLayout:
     """Checkpoint-scoped tensor namespaces and their source shard ownership."""

@@ -320,6 +320,62 @@ def test_on_start_writes_only_int4_top_level_mse_keys(monkeypatch):
     assert cfg["_regions"][1]["mse_divisor_min"] == 224.0
 
 
+@pytest.mark.parametrize("override, root_hidden, expected_nested", [
+    (None, 8, 16),
+    (4, 4, 4),
+], ids=["from-nested-config", "explicit-override"])
+def test_on_start_derives_nested_hidden_size_by_scope(
+    monkeypatch, tmp_path, override, root_hidden, expected_nested,
+):
+    import json
+    import torch
+    from qlean.modifiers_engine.generalQuantEngine import base
+
+    source = tmp_path / "source"
+    (source / "draft").mkdir(parents=True)
+    (source / "draft" / "config.json").write_text(
+        json.dumps({"hidden_size": 16}), encoding="utf-8")
+    weight_map = {"x.weight": "a.safetensors"}
+    captured = {}
+
+    def fake_run_engine(*args, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(stats_by_scope={}, weight_maps_by_scope={})
+
+    monkeypatch.setattr(base, "load_source_metadata",
+                        lambda path, **kw: ({"hidden_size": 8}, weight_map))
+    monkeypatch.setattr(base, "discover_source_layout", lambda path: SimpleNamespace(
+        checkpoint_maps={"": weight_map, "draft": {"x.weight": "a.safetensors"}},
+        headers={},
+        source_files=[("a.safetensors", "source/a.safetensors")],
+        shard_owners={"a.safetensors": ""},
+    ))
+    monkeypatch.setattr(base, "inspect_source_regions", lambda *a, **kw: {})
+    monkeypatch.setattr(base, "run_engine", fake_run_engine)
+    monkeypatch.setattr(base, "report_region_hits", lambda *a, **kw: None)
+    monkeypatch.setattr(base, "copy_model_assets", lambda *a, **kw: None)
+    monkeypatch.setattr(base, "finalize_checkpoint_configs", lambda *a, **kw: None)
+
+    params = {
+        "primary_scheme": "W8A8",
+        "regions": [{"name": "fallback", "match": "*"}],
+    }
+    if override is not None:
+        params["hidden_size"] = override
+    modifier = base.GeneralQuantEngineModifier(**params)
+    modifier.on_initialize(None)
+    state = SimpleNamespace(model=SimpleNamespace(path=str(source)), save_path="save")
+    default_dtype = torch.get_default_dtype()
+    try:
+        modifier.on_start(state)
+    finally:
+        torch.set_default_dtype(default_dtype)
+
+    cfg = captured["transform_cfg"]
+    assert cfg["hidden_size"] == root_hidden
+    assert cfg["hidden_size_by_scope"] == {"draft": expected_nested}
+
+
 def test_mixed_regions_isolate_search_cfg_in_plan_and_execution(quantizer_spy, monkeypatch):
     import torch
     from qlean.modifiers_engine._runtime.region_router import (

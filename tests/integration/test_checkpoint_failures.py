@@ -736,6 +736,83 @@ def test_nested_same_name_weights_use_checkpoint_local_stats(
     assert ("model.proj" in nested_ignore) == (scaled_scope == "")
 
 
+@pytest.mark.parametrize("override, expected_shapes", [
+    (None, {"": (2, 8), "draft": (2, 16)}),
+    (4, {"": (1, 4), "draft": (1, 4)}),
+], ids=["per-scope-config", "explicit-override"])
+def test_nested_experts_transpose_uses_per_scope_hidden_size(
+    tmp_path, build_conversion, recipe_factory, override, expected_shapes,
+):
+    import torch
+    from types import SimpleNamespace
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from qlean.args import OtherArguments
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output = tmp_path / "output"
+    root_config = {
+        "model_type": "qlean_test", "architectures": ["QleanTestModel"],
+        "text_config": {"hidden_size": 8},
+    }
+    draft_config = {
+        "model_type": "qlean_test", "architectures": ["QleanTestModel"],
+        "hidden_size": 16,
+    }
+    if override is None:
+        root_shape, draft_shape = (1, 8, 4), (1, 16, 4)
+    else:
+        root_shape, draft_shape = (1, 4, 2), (1, 4, 2)
+    root_expert = torch.arange(
+        torch.tensor(root_shape).prod().item(), dtype=torch.float32,
+    ).reshape(root_shape).to(torch.bfloat16)
+    draft_expert = torch.arange(
+        torch.tensor(draft_shape).prod().item(), dtype=torch.float32,
+    ).reshape(draft_shape).to(torch.bfloat16)
+    (source / "config.json").write_text(json.dumps(root_config))
+    (source / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"model.mlp.experts.gate_up_proj": "model.safetensors"},
+    }))
+    save_file({"model.mlp.experts.gate_up_proj": root_expert},
+              str(source / "model.safetensors"))
+    (draft / "config.json").write_text(json.dumps(draft_config))
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"model.mlp.experts.gate_up_proj": "model.safetensors"},
+    }))
+    save_file({"model.mlp.experts.gate_up_proj": draft_expert},
+              str(draft / "model.safetensors"))
+
+    params = {
+        "regions": [
+            {
+                "name": "experts", "match": "model.mlp.experts.gate_up_proj",
+                "dst": "W8A8", "expert_mode": "unpack",
+                "split_gate_up": True, "transpose": "auto",
+            },
+            {"name": "fallback", "match": "*"},
+        ],
+        "num_gpus": 1, "resume": False, "sglang_wa": False, "verify": "off",
+    }
+    if override is not None:
+        params["hidden_size"] = override
+    recipe = recipe_factory(**params)
+    case = SimpleNamespace(
+        path=source, output=output, shard_names=["model.safetensors"],
+        source_format="BF16",
+    )
+    conversion = build_conversion(case, custom_recipe=recipe)
+    conversion.compressor.post_train(OtherArguments())
+
+    for scope, expected in expected_shapes.items():
+        shard = output / (f"{scope}/model.safetensors" if scope else "model.safetensors")
+        with safe_open(str(shard), framework="pt") as handle:
+            for role in ("gate_proj", "up_proj"):
+                key = f"model.mlp.experts.0.{role}.weight"
+                assert handle.get_tensor(key).shape == expected
+
+
 def test_engine_writes_root_index_for_all_nested_layout(tmp_path):
     import torch
     from safetensors.torch import save_file

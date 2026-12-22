@@ -170,6 +170,35 @@ def test_fp8_mse_nonfinite_output_is_checked_not_skipped(verify_case, damage, vi
     assert case.ctx.stats == {"verify_rows": 1}
 
 
+@pytest.mark.parametrize("case_name", ["weight-columns", "scale-columns", "scale-rows"])
+def test_fp8_mse_malformed_shapes_record_error(verify_case, case_name):
+    import torch
+
+    case = verify_case
+    case.ctx.transform_cfg["scale_search"] = "mse"
+    case.weight = torch.zeros((2, 32), dtype=torch.float32)
+    raw = torch.zeros((2, 32), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scale = torch.ones((2, 1), dtype=torch.float32)
+    if case_name == "weight-columns":
+        raw = torch.zeros((2, 31), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    elif case_name == "scale-columns":
+        scale = torch.ones((2, 2), dtype=torch.float32)
+    else:
+        scale = torch.ones((3, 1), dtype=torch.float32)
+    case.produced = [("x.weight", raw), ("x.weight_scale", scale)]
+
+    _emit(case, ("quant", "x.weight", "FP8_DYNAMIC"))
+
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["quant_mode"] == "fp8"
+    assert row["numel"] == "64"
+    assert row["status"] == "error_ValueError"
+    assert row["violations"] == "-1"
+    assert "shape" in row["detail"]
+    assert case.ctx.stats == {"verify_rows": 1, "verify_errors": 1}
+
+
 @pytest.mark.parametrize("scheme", ["FP8_DYNAMIC", "MXFP4"])
 @pytest.mark.parametrize("damaged", [False, True], ids=["valid", "damaged-scale"])
 @pytest.mark.parametrize("scale_search", ["absmax", "mse"])
