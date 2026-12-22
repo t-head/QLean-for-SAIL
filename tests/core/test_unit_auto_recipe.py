@@ -85,6 +85,29 @@ def test_auto_recipe_discovers_nested_shards_and_skips_hidden(auto_case, tensor_
     ]
 
 
+def test_auto_recipe_reads_nested_only_quantized_shard(auto_case, tensor_factory):
+    from safetensors.torch import save_file
+    from qlean.core import auto_recipe
+
+    source = auto_case.source
+    (source / "draft").mkdir()
+    (source / "draft" / "config.json").write_text("{}", encoding="utf-8")
+    save_file({"counter": tensor_factory((2, 4))}, str(source / "a.safetensors"))
+    save_file({
+        "model.proj.weight": tensor_factory((2, 4)),
+        "model.proj.weight_scale_inv": tensor_factory((1, 1)),
+    }, str(source / "draft" / "nested.safetensors"))
+
+    recipe = auto_recipe.build_auto_recipe("FP8", "FP8_DYNAMIC", str(source))
+    params = recipe["quant_stage"]["quant_modifiers"]["GeneralQuantEngineModifier"]
+
+    assert params["regions"] == [
+        {"name": "weights", "match": ["*.weight"], "src": "fp8_block", "dst": "FP8_DYNAMIC"},
+        {"name": "fallback", "match": "*"},
+    ]
+    assert params["dequant_block_size"] == 128
+
+
 def test_fallback_is_retained_without_weight_hits(auto_case):
     params = auto_case.build(["counter"])
     assert params["regions"] == [{"name": "fallback", "match": "*"}]

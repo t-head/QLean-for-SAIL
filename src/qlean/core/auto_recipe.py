@@ -4,7 +4,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
-import os
 from importlib.resources import files
 from pathlib import Path
 
@@ -36,18 +35,9 @@ ARCHITECTURE_PRESETS = {
 
 
 def _source_shard_paths(model_path: str) -> list:
-    shards = []
-    source = Path(model_path)
-    for root, dirs, filenames in os.walk(source, followlinks=False):
-        root_path = Path(root)
-        dirs[:] = sorted(
-            name for name in dirs
-            if not name.startswith(".") and not (root_path / name).is_symlink()
-        )
-        for filename in filenames:
-            if not filename.startswith(".") and filename.endswith(".safetensors"):
-                shards.append(root_path / filename)
-    return sorted(shards)
+    from qlean.utils.weight_file import iter_source_shards
+
+    return sorted(Path(resolved) for _, resolved in iter_source_shards(model_path))
 
 
 def build_auto_recipe(input_format: str, output_format: str, model_path: str,

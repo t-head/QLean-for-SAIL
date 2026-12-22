@@ -129,6 +129,81 @@ def test_empty_directory_defaults_to_bf16(tmp_path):
     assert detect_input_format(str(tmp_path)) == "BF16"
 
 
+def test_detect_input_format_checks_nested_scopes(tmp_path, tensor_factory):
+    from safetensors.torch import save_file
+    from qlean.core.utils import detect_input_format
+
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    save_file({"root.weight": tensor_factory((1, 1))},
+              str(tmp_path / "model.safetensors"))
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    (draft / "config.json").write_text("{}", encoding="utf-8")
+    save_file({
+        "draft.weight": tensor_factory((1, 1)),
+        "draft.weight_scale_inv": tensor_factory((1, 1)),
+    }, str(draft / "nested.safetensors"))
+    (tmp_path / ".cache").mkdir()
+    save_file(
+        {"cached.weight.scale_inv": tensor_factory((1, 1))},
+        str(tmp_path / ".cache" / "cached.safetensors"),
+    )
+
+    assert detect_input_format(str(tmp_path)) == "FP8"
+
+
+def test_detect_input_format_rejects_conflicting_shards_within_scope(
+    tmp_path, tensor_factory,
+):
+    from safetensors.torch import save_file
+    from qlean.core.utils import detect_input_format
+
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"x.weight": "fp8.safetensors"}}), encoding="utf-8",
+    )
+    save_file({
+        "x.weight": tensor_factory((1, 1)),
+        "x.weight_scale_inv": tensor_factory((1, 1)),
+    }, str(tmp_path / "fp8.safetensors"))
+    save_file({
+        "y.weight": tensor_factory((1, 1)),
+        "y.weight_scale": tensor_factory((1, 1)),
+        "y.weight_scale_2": tensor_factory((1, 1)),
+        "y.input_scale": tensor_factory((1, 1)),
+    }, str(tmp_path / "nvfp4.safetensors"))
+
+    with pytest.raises(ValueError, match="Conflicting source formats within checkpoint scope") as caught:
+        detect_input_format(str(tmp_path))
+    assert "fp8.safetensors" in str(caught.value)
+    assert "nvfp4.safetensors" in str(caught.value)
+
+
+def test_detect_input_format_rejects_formats_mixed_across_scopes(tmp_path, tensor_factory):
+    from safetensors.torch import save_file
+    from qlean.core.utils import detect_input_format
+
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    save_file({
+        "root.weight": tensor_factory((1, 1)),
+        "root.weight_scale_inv": tensor_factory((1, 1)),
+    }, str(tmp_path / "model.safetensors"))
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    (draft / "config.json").write_text("{}", encoding="utf-8")
+    save_file({
+        "draft.weight": tensor_factory((1, 1)),
+        "draft.weight_scale": tensor_factory((1, 1)),
+        "draft.weight_scale_2": tensor_factory((1, 1)),
+        "draft.input_scale": tensor_factory((1, 1)),
+    }, str(draft / "nested.safetensors"))
+
+    with pytest.raises(ValueError, match="Mixed source formats across checkpoint scopes") as caught:
+        detect_input_format(str(tmp_path))
+    assert "<root>: FP8" in str(caught.value)
+    assert "draft: NVFP4" in str(caught.value)
+
+
 def test_checkpoint_discovery_recurses_into_dspark(tmp_path, tensor_factory):
     from safetensors.torch import save_file
     from qlean.utils import get_checkpoint_files

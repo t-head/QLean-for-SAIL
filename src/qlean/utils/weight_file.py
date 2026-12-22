@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+from pathlib import Path
 from typing import List
 from huggingface_hub import list_repo_files
 from transformers.utils.hub import cached_file
@@ -12,7 +13,12 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["get_checkpoint_files", "is_weights_file"]
+__all__ = [
+    "get_checkpoint_files",
+    "is_weights_file",
+    "iter_checkpoint_scopes",
+    "iter_source_shards",
+]
 
 weights_files = [
     ".bin",
@@ -48,6 +54,41 @@ def get_checkpoint_files(model_stub: str | os.PathLike,
             file_paths.append(file_path)
 
     return [(file_path, cached_file(model_stub, file_path)) for file_path in file_paths]
+
+
+def iter_source_shards(model_path: str) -> List[tuple]:
+    """Return sorted (relative POSIX name, resolved path) pairs for visible shards."""
+    source = Path(model_path)
+    shards = []
+    for root, dirs, filenames in os.walk(source, followlinks=False):
+        root_path = Path(root)
+        dirs[:] = sorted(
+            name for name in dirs
+            if not name.startswith(".") and not (root_path / name).is_symlink()
+        )
+        relative_dir = root_path.relative_to(source)
+        for filename in filenames:
+            if not filename.startswith(".") and filename.endswith(".safetensors"):
+                relative = (relative_dir / filename).as_posix()
+                shards.append((relative, str(root_path / filename)))
+    return sorted(shards)
+
+
+def iter_checkpoint_scopes(model_path: str) -> List[str]:
+    """Return sorted relative checkpoint scopes, always including the root scope."""
+    source = Path(model_path)
+    scopes = {""}
+    for root, dirs, filenames in os.walk(source, followlinks=False):
+        root_path = Path(root)
+        dirs[:] = sorted(
+            name for name in dirs
+            if not name.startswith(".") and not (root_path / name).is_symlink()
+        )
+        if "config.json" in filenames:
+            relative_dir = root_path.relative_to(source)
+            if relative_dir != Path("."):
+                scopes.add(relative_dir.as_posix())
+    return sorted(scopes)
 
 
 def walk_file_paths(root_dir: str, ignore: str | None = None,

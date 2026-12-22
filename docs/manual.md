@@ -193,38 +193,6 @@ qlean --model_name ZhipuAI/GLM-5.3-Flash \
       --recipe /path/to/recipe.yaml
 ```
 
-## FP8 MSE-Direct Scale Search (Per Region)
-
-`FP8_DYNAMIC` and `FP8_BLOCK` regions can enable the MSE divisor search independently, with a grid tuned to their source format (NVFP4 sources often use a finer grid or `mse_refine_step`, MXFP8 sources generally do not need refinement).
-
-```yaml
-quant_stage:
-  quantization_modifiers:
-    GeneralQuantEngineModifier:
-      primary_scheme: FP8_DYNAMIC
-      sglang_wa: false
-      regions:
-        - name: experts             # NVFP4 -> FP8_DYNAMIC
-          match: "*.experts.*.weight_packed"
-          src: NVFP4
-          dst: FP8_DYNAMIC
-          scale_search: mse        # Required grid below; no implicit defaults.
-          mse_divisor_min: 224.0
-          mse_divisor_max: 448.0
-          mse_divisor_step: 8.0
-          mse_refine_step: 0.25    # Optional; 0 or omitted disables refinement.
-        - name: attn                # MXFP8 -> FP8_DYNAMIC
-          match: "*.self_attn.*.weight"
-          src: MXFP8
-          dst: FP8_DYNAMIC
-          scale_search: mse
-          mse_divisor_min: 240.0
-          mse_divisor_max: 448.0
-          mse_divisor_step: 16.0
-        - name: fallback
-          match: "*"
-```
-
 ## Checking What Ran
 
 The log prints a routing report after each run:

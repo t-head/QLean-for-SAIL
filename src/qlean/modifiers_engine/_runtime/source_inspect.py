@@ -24,6 +24,7 @@ from qlean.modifiers_engine._runtime.region_router import (
     match_region,
     region_patterns,
 )
+from qlean.utils.weight_file import iter_checkpoint_scopes, iter_source_shards
 
 logger = logging.getLogger(__name__)
 
@@ -136,29 +137,15 @@ def _index_shard_name(scope: str, file_name: str, index_path: Path) -> str:
 def discover_source_layout(model_path: str) -> SourceLayout:
     """Discover root and nested checkpoints without merging their tensor keys."""
     source = Path(model_path)
-    source_files = []
-    checkpoint_dirs = {""}
-    for root, dirs, filenames in os.walk(source, followlinks=False):
-        root_path = Path(root)
-        dirs[:] = sorted(
-            name for name in dirs
-            if not name.startswith(".") and not (root_path / name).is_symlink()
-        )
-        relative_dir = root_path.relative_to(source)
-        scope = "" if relative_dir == Path(".") else relative_dir.as_posix()
-        if "config.json" in filenames:
-            checkpoint_dirs.add(scope)
-        for filename in filenames:
-            if not filename.startswith(".") and filename.endswith(".safetensors"):
-                file_name = (relative_dir / filename).as_posix()
-                source_files.append((file_name, str(root_path / filename)))
-    source_files.sort()
+    source_files = iter_source_shards(model_path)
     if not source_files:
         raise FileNotFoundError(f"No .safetensors files found in {model_path}")
+    checkpoint_dirs = set(iter_checkpoint_scopes(model_path))
 
     checkpoint_maps = {scope: {} for scope in sorted(checkpoint_dirs)}
     shard_owners = {}
     shard_members = {}
+    indexed_shards = set()
 
     def declare_member(file_name: str, scope: str) -> None:
         members = shard_members.setdefault(file_name, [])
@@ -174,6 +161,7 @@ def discover_source_layout(model_path: str) -> SourceLayout:
             file_name = _index_shard_name(scope, indexed_name, index_path)
             # Normalize local names such as "./model.safetensors" for header matching.
             local_name = _index_shard_name("", indexed_name, index_path)
+            indexed_shards.add(file_name)
             # The root index is declared first and owns shared physical shards, while
             # nested indexes keep their own membership and tensor namespace.
             shard_owners.setdefault(file_name, scope)
@@ -206,20 +194,27 @@ def discover_source_layout(model_path: str) -> SourceLayout:
         )
         header = _read_safetensors_header(resolved_path)
         headers[file_name] = header
-        weight_map = checkpoint_maps[scope]
-        for key in header:
-            previous = weight_map.get(key)
-            if previous is not None and previous != local_name:
-                raise ValueError(
-                    f"[source inspect] Duplicate tensor {key!r} in shards "
-                    f"{previous!r} and {local_name!r} of checkpoint {scope!r}"
-                )
-            weight_map[key] = local_name
-        # Fill omitted auxiliary keys only for tensors each member already declares
-        # in this shard; unrelated header tensors stay out of that namespace.
-        for member_scope in list(shard_members.get(file_name, [])):
-            if member_scope == scope:
-                continue
+        if file_name in indexed_shards:
+            # An index may reference only a subset of a shared physical shard; keep
+            # declared keys and fill their associated aux keys from the header.
+            member_scopes = list(shard_members.get(file_name, []))
+        else:
+            weight_map = checkpoint_maps[scope]
+            for key in header:
+                previous = weight_map.get(key)
+                if previous is not None and previous != local_name:
+                    raise ValueError(
+                        f"[source inspect] Duplicate tensor {key!r} in shards "
+                        f"{previous!r} and {local_name!r} of checkpoint {scope!r}"
+                    )
+                weight_map[key] = local_name
+            # Fill omitted auxiliary keys only for tensors each member already declares
+            # in this shard; unrelated header tensors stay out of that namespace.
+            member_scopes = [
+                member_scope for member_scope in shard_members.get(file_name, [])
+                if member_scope != scope
+            ]
+        for member_scope in member_scopes:
             member_map = checkpoint_maps[member_scope]
             member_local = _local_name_for_scope(file_name, member_scope)
             member_keys = [

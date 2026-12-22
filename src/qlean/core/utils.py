@@ -7,7 +7,6 @@ import sys, os
 import copy
 import yaml, json
 import subprocess
-from glob import glob
 from typing import List, Tuple
 from safetensors import safe_open
 from importlib.resources import files
@@ -185,36 +184,86 @@ def _retarget_recipe_to_bf16(recipe_dict: dict, input_format: str, recipe) -> No
     )
 
 
-def detect_input_format(model_path: str) -> str:
-    """
-    Detect the weight format of a model, e.g. "FP8" / "NVFP4" / "BF16".
-    Three levels: config.json/hf_quant_config.json → index.json → safetensor keys.
-    """
-    # Level 1: quantization_config
-    quant_method = _read_quant_method(model_path)
-    if quant_method in ("fp8",):
+def _format_from_quant_method(quant_method: str):
+    if quant_method == "fp8":
         return "FP8"
-    if quant_method in ("nvfp4",):
+    if quant_method == "nvfp4":
         return "NVFP4"
     if quant_method in ("compressed-tensors", "gptq", "awq", "bitsandbytes"):
         return quant_method.upper()  # internal format, absent from the route table; auto mode rejects it
+    return None
+
+
+def _detect_scope_format(scope_dir: str, shards: list, scope: str):
+    # Level 1: quantization_config
+    fmt = _format_from_quant_method(_read_quant_method(scope_dir))
+    if fmt:
+        return fmt
 
     # Level 2: weight_map keys in index.json
-    index_file = os.path.join(model_path, "model.safetensors.index.json")
+    index_file = os.path.join(scope_dir, "model.safetensors.index.json")
     if os.path.exists(index_file):
         weight_map = json.load(open(index_file)).get("weight_map", {})
         fmt = _detect_from_keys(weight_map.keys())
         if fmt:
             return fmt
 
-    # Level 3: scan the keys of every safetensors file
-    st_files = sorted(glob(os.path.join(model_path, "*.safetensors")))
-    for st_file in st_files:
+    # Level 3: scan the keys of every safetensors file in this scope
+    formats = {}
+    for _, st_file in shards:
         with safe_open(st_file, framework="pt", device="cpu") as f:
-            fmt = _detect_from_keys(f.keys())
-            if fmt:
-                return fmt
+            shard_fmt = _detect_from_keys(f.keys())
+        if shard_fmt:
+            formats.setdefault(shard_fmt, []).append(os.path.basename(st_file))
+    if len(formats) > 1:
+        details = ", ".join(
+            f"{fmt} in {', '.join(sorted(files[:3]))}"
+            for fmt, files in sorted(formats.items())
+        )
+        raise ValueError(
+            f"Conflicting source formats within checkpoint scope {scope or '<root>'!r}: "
+            f"{details}; use an explicit --recipe to describe a mixed-format checkpoint"
+        )
+    if formats:
+        return next(iter(formats))
+    return None
 
+
+def detect_input_format(model_path: str) -> str:
+    """
+    Detect the weight format of a model, e.g. "FP8" / "NVFP4" / "BF16".
+    Each checkpoint scope uses three levels: config.json/hf_quant_config.json →
+    index.json → safetensor keys.
+    """
+    from qlean.utils.weight_file import iter_checkpoint_scopes, iter_source_shards
+
+    scopes = iter_checkpoint_scopes(model_path)
+    shards_by_scope = {scope: [] for scope in scopes}
+    for relative_name, resolved_path in iter_source_shards(model_path):
+        scope = ""
+        for candidate in scopes:
+            if candidate and relative_name.startswith(candidate + "/"):
+                if len(candidate) > len(scope):
+                    scope = candidate
+        shards_by_scope[scope].append((relative_name, resolved_path))
+
+    detected = {}
+    for scope in scopes:
+        scope_dir = os.path.join(model_path, scope) if scope else model_path
+        fmt = _detect_scope_format(scope_dir, shards_by_scope[scope], scope)
+        if fmt:
+            detected[scope] = fmt
+    formats = set(detected.values())
+    if len(formats) > 1:
+        details = ", ".join(
+            f"{scope or '<root>'}: {fmt}" for scope, fmt in sorted(detected.items())
+        )
+        raise ValueError(
+            f"Mixed source formats across checkpoint scopes ({details}); "
+            "use an explicit --recipe because one input format cannot describe all scopes"
+        )
+    if formats:
+        return next(iter(formats))
     return "BF16"
 
 def _read_quant_method(model_path: str) -> str:

@@ -15,7 +15,8 @@ FINGERPRINT_FILENAME = ".qlean_engine_fingerprint.json"
 
 def build_fingerprint(model_path: str, source_files, transform_cfg: dict,
                       dequant_id, num_gpus: int, *, checkpoint_maps=None,
-                      shard_owners=None) -> dict:
+                      shard_owners=None, shard_members=None,
+                      scope_hidden_sizes=None) -> dict:
     source_meta = []
     extra = ["config.json", "model.safetensors.index.json"]
     for name in extra:
@@ -46,9 +47,24 @@ def build_fingerprint(model_path: str, source_files, transform_cfg: dict,
     has_nonroot_owner = bool(shard_owners) and any(
         owner for owner in shard_owners.values()
     )
-    if has_nested or has_nonroot_owner:
+    has_shared = bool(shard_members) and any(
+        len(members) > 1 for members in shard_members.values()
+    )
+    hidden_by_scope = {
+        scope: hidden
+        for scope, hidden in (scope_hidden_sizes or {}).items()
+        if scope
+    }
+    if has_nested or has_nonroot_owner or has_shared or hidden_by_scope:
         payload["checkpoint_maps"] = checkpoint_maps
         payload["shard_owners"] = shard_owners
+        if shard_members:
+            payload["shard_members"] = {
+                name: sorted(members)
+                for name, members in shard_members.items()
+            }
+        if hidden_by_scope:
+            payload["scope_hidden_sizes"] = hidden_by_scope
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return {
         "algorithm": "sha256:shard-engine-v1",

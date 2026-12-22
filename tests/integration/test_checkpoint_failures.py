@@ -1306,3 +1306,251 @@ def test_shared_shard_attributes_stats_to_member_source_keys_and_resumes(tmp_pat
     assert sorted(resumed["seen_tensors"]) == sorted(result["seen_tensors"])
     assert resumed.stats_by_scope == result.stats_by_scope
     assert resumed.weight_maps_by_scope == result.weight_maps_by_scope
+
+
+def test_indexed_subset_shared_shard_discovers_declared_keys_and_runs(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import run_engine
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output = tmp_path / "output"
+    save_file({
+        "x.weight": torch.ones((2, 4)).to(torch.float8_e4m3fn),
+        "x.weight_scale_inv": torch.ones((1, 1)),
+        "y.weight": torch.full((2, 4), 2.0).to(torch.float8_e4m3fn),
+        "y.weight_scale_inv": torch.full((1, 1), 2.0),
+        "undeclared.weight": torch.ones((1, 1)),
+    }, str(draft / "shared.safetensors"))
+    (source / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"x.weight": "draft/shared.safetensors"},
+    }))
+    (draft / "config.json").write_text("{}")
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"y.weight": "shared.safetensors"},
+    }))
+
+    layout = discover_source_layout(str(source))
+
+    assert layout.shard_owners["draft/shared.safetensors"] == ""
+    assert layout.shard_members["draft/shared.safetensors"] == ["", "draft"]
+    assert layout.checkpoint_maps[""] == {
+        "x.weight": "draft/shared.safetensors",
+        "x.weight_scale_inv": "draft/shared.safetensors",
+    }
+    assert layout.checkpoint_maps["draft"] == {
+        "y.weight": "shared.safetensors",
+        "y.weight_scale_inv": "shared.safetensors",
+    }
+
+    def run(resume):
+        return run_engine(
+            str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+            process_tensor=_record_shared_stats, expected_output_keys=_copy_expected_keys,
+            transform_cfg={}, num_gpus=1, resume=resume, force_rerun=not resume,
+            checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+            shard_members=layout.shard_members,
+        )
+
+    result = run(resume=False)
+
+    assert sorted(result["seen_tensors"]) == ["x.weight", "y.weight"]
+    assert result["processed_tensors"] == 2
+    assert result.stats_by_scope[""]["seen_tensors"] == ["x.weight"]
+    assert result.stats_by_scope[""]["processed_tensors"] == 1
+    assert result.stats_by_scope["draft"]["seen_tensors"] == ["y.weight"]
+    assert result.stats_by_scope["draft"]["processed_tensors"] == 1
+    assert result.weight_maps_by_scope == {
+        "": {"x.weight": "draft/shared.safetensors"},
+        "draft": {"y.weight": "shared.safetensors"},
+    }
+    assert json.loads((output / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ] == result.weight_maps_by_scope[""]
+    assert json.loads((output / "draft" / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ] == result.weight_maps_by_scope["draft"]
+
+    resumed = run(resume=True)
+    assert resumed.get("resumed_shards") == 1
+    assert sorted(resumed["seen_tensors"]) == sorted(result["seen_tensors"])
+    assert resumed.stats_by_scope == result.stats_by_scope
+    assert resumed.weight_maps_by_scope == result.weight_maps_by_scope
+
+
+def test_engine_rejects_shared_shard_output_key_collision_before_output(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.plan import make_hooks
+    from qlean.modifiers_engine._runtime.region_router import (
+        normalize_regions,
+        spec_plan_fn,
+    )
+    from qlean.modifiers_engine._runtime.run_engine import run_engine
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output = tmp_path / "output"
+    save_file({
+        "x.weight": torch.ones((2, 4)).to(torch.float8_e4m3fn),
+        "x.weight_scale_inv": torch.ones((1, 1)),
+        "x.weight_packed": torch.zeros((2, 2), dtype=torch.uint8),
+        "x.weight_scale": torch.ones((2, 1)),
+        "x.weight_scale_2": torch.ones((1,)),
+    }, str(draft / "shared.safetensors"))
+    (source / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"x.weight": "draft/shared.safetensors"},
+    }))
+    (draft / "config.json").write_text("{}")
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"x.weight_packed": "shared.safetensors"},
+    }))
+    layout = discover_source_layout(str(source))
+    regions = normalize_regions([
+        {"name": "fp8", "match": "x.weight", "src": "fp8_block", "dst": "bf16"},
+        {
+            "name": "nvfp4", "match": "x.weight_packed",
+            "src": "nvfp4", "dst": "bf16",
+        },
+        {"name": "fallback", "match": "*"},
+    ])
+    process_tensor, expected_output_keys = make_hooks(spec_plan_fn)
+
+    with pytest.raises(ValueError, match="colliding output key") as caught:
+        run_engine(
+            str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+            process_tensor=process_tensor, expected_output_keys=expected_output_keys,
+            transform_cfg={"_regions": regions}, num_gpus=1,
+            resume=False, force_rerun=True,
+            checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+            shard_members=layout.shard_members,
+        )
+
+    message = str(caught.value)
+    assert "x.weight" in message and "x.weight_packed" in message
+    assert "draft/shared.safetensors" in message
+    assert not output.exists()
+
+
+def test_engine_rejects_shared_shard_with_incompatible_member_layouts(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.region_router import normalize_regions
+    from qlean.modifiers_engine._runtime.run_engine import run_engine
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    key = "model.mlp.experts.gate_up_proj"
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output = tmp_path / "output"
+    save_file({
+        key: torch.ones((1, 8, 4), dtype=torch.bfloat16),
+    }, str(draft / "shared.safetensors"))
+    (source / "config.json").write_text(json.dumps({"hidden_size": 8}))
+    (draft / "config.json").write_text(json.dumps({"hidden_size": 16}))
+    (source / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {key: "draft/shared.safetensors"},
+    }))
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {key: "shared.safetensors"},
+    }))
+    layout = discover_source_layout(str(source))
+    regions = normalize_regions([
+        {
+            "name": "experts", "match": key, "dst": "W8A8",
+            "expert_mode": "unpack", "split_gate_up": True, "transpose": "auto",
+        },
+        {"name": "fallback", "match": "*"},
+    ])
+
+    with pytest.raises(ValueError, match="plans different output layouts") as caught:
+        run_engine(
+            str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+            process_tensor=_copy_tensor, expected_output_keys=_copy_expected_keys,
+            transform_cfg={"_regions": regions, "hidden_size": 8},
+            num_gpus=1, resume=False, force_rerun=True,
+            checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+            shard_members=layout.shard_members,
+        )
+
+    assert key in str(caught.value)
+    assert "draft/shared.safetensors" in str(caught.value)
+    assert not output.exists()
+
+
+def test_nested_config_hidden_change_invalidates_engine_fingerprint(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.fingerprint import load_fingerprint
+    from qlean.modifiers_engine._runtime.run_engine import run_engine
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output = tmp_path / "output"
+    save_file({"root.weight": torch.ones((1, 1))}, str(source / "root.safetensors"))
+    save_file({"shared.weight": torch.ones((1, 1))}, str(draft / "shared.safetensors"))
+    (source / "config.json").write_text(json.dumps({"hidden_size": 8}))
+    (source / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {
+            "shared.weight": "draft/shared.safetensors",
+            "root.weight": "root.safetensors",
+        },
+    }))
+    (draft / "config.json").write_text(json.dumps({"hidden_size": 16}))
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"shared.weight": "shared.safetensors"},
+    }))
+    layout = discover_source_layout(str(source))
+
+    def run():
+        return run_engine(
+            str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+            process_tensor=_copy_tensor, expected_output_keys=_copy_expected_keys,
+            transform_cfg={"hidden_size": 8}, num_gpus=1, resume=False, force_rerun=True,
+            checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+            shard_members=layout.shard_members,
+        )
+
+    run()
+    first = load_fingerprint(str(output))
+    (draft / "config.json").write_text(json.dumps({"hidden_size": 32}))
+    run()
+    second = load_fingerprint(str(output))
+
+    assert first["hash"] != second["hash"]
+
+
+def test_run_engine_restores_torch_default_dtype(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import run_engine
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    source = tmp_path / "source"
+    source.mkdir()
+    output = tmp_path / "output"
+    save_file({"x.weight": torch.ones((2, 2), dtype=torch.bfloat16)},
+              str(source / "model.safetensors"))
+    layout = discover_source_layout(str(source))
+
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float32)
+    try:
+        run_engine(
+            str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+            process_tensor=_copy_tensor, expected_output_keys=_copy_expected_keys,
+            transform_cfg={}, num_gpus=1, resume=False, force_rerun=True,
+            checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+            shard_members=layout.shard_members,
+        )
+        assert torch.get_default_dtype() == torch.float32
+    finally:
+        torch.set_default_dtype(previous)

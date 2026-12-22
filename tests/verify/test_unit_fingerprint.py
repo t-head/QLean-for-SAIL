@@ -116,6 +116,56 @@ def test_flat_root_only_fingerprint_matches_legacy_hash(fingerprint_case):
     assert flat["algorithm"] == "sha256:shard-engine-v1"
 
 
+def test_fingerprint_detects_shard_members_and_scope_hidden_sizes(fingerprint_case):
+    case = fingerprint_case
+    shared = {"a.safetensors": ["", "nested"]}
+    base_kwargs = {
+        "checkpoint_maps": {"": case.weight_map},
+        "shard_owners": {"a.safetensors": ""},
+    }
+    base = case.fp.build_fingerprint(
+        str(case.source), case.files, case.cfg, None, 1,
+        shard_members=shared, scope_hidden_sizes={"nested": 16}, **base_kwargs,
+    )
+    reordered = case.fp.build_fingerprint(
+        str(case.source), case.files, case.cfg, None, 1,
+        shard_members={"a.safetensors": ["nested", ""]},
+        scope_hidden_sizes={"nested": 16}, **base_kwargs,
+    )
+    changed_members = case.fp.build_fingerprint(
+        str(case.source), case.files, case.cfg, None, 1,
+        shard_members={"a.safetensors": ["", "other"]},
+        scope_hidden_sizes={"nested": 16}, **base_kwargs,
+    )
+    changed_hidden = case.fp.build_fingerprint(
+        str(case.source), case.files, case.cfg, None, 1,
+        shard_members=shared, scope_hidden_sizes={"nested": 32}, **base_kwargs,
+    )
+    without_hidden = case.fp.build_fingerprint(
+        str(case.source), case.files, case.cfg, None, 1,
+        shard_members=shared, **base_kwargs,
+    )
+
+    assert reordered == base
+    assert changed_members["hash"] != base["hash"]
+    assert changed_hidden["hash"] != base["hash"]
+    assert without_hidden["hash"] != base["hash"]
+
+
+def test_flat_root_only_fingerprint_ignores_root_scope_hidden_entry(fingerprint_case):
+    case = fingerprint_case
+    legacy = _build(case)
+    flat = case.fp.build_fingerprint(
+        str(case.source), case.files, case.cfg, None, 1,
+        checkpoint_maps={"": case.weight_map},
+        shard_owners={name: "" for name in set(case.weight_map.values())},
+        shard_members={name: [""] for name in set(case.weight_map.values())},
+        scope_hidden_sizes={"": 4},
+    )
+
+    assert flat == legacy
+
+
 def test_fingerprint_detects_same_size_index_edit(fingerprint_case):
     case = fingerprint_case
     path = case.source / "model.safetensors.index.json"

@@ -62,6 +62,7 @@ from qlean.modifiers_engine._runtime.region_router import (
     CONSUMED_SOURCE_SUFFIXES,
     _match_pattern,
     _validate_match_pattern,
+    spec_plan_fn,
 )
 from qlean.modifiers_engine._runtime.scale_utils import (
     SCALE_RULES_BY_KIND,
@@ -255,6 +256,25 @@ def _scope_transform_cfg(spec: ShardRunSpec, scope: str) -> dict:
     return {**cfg, "hidden_size": hidden}
 
 
+def _scope_map(spec: ShardRunSpec, scope: str) -> dict:
+    if spec.checkpoint_maps is None:
+        return spec.weight_map
+    return spec.checkpoint_maps.get(scope) or {}
+
+
+def _effective_scope_hidden_sizes(spec: ShardRunSpec) -> dict:
+    scopes = set(spec.checkpoint_maps or {})
+    scopes.update((spec.shard_owners or {}).values())
+    for members in (spec.shard_members or {}).values():
+        scopes.update(members)
+    hidden_sizes = {}
+    for scope in sorted(scope for scope in scopes if scope):
+        hidden = _scope_transform_cfg(spec, scope).get("hidden_size")
+        if hidden is not None:
+            hidden_sizes[scope] = hidden
+    return hidden_sizes
+
+
 def _scope_physical_name(scope: str, local_name: str) -> str:
     relative = os.path.join(scope, local_name) if scope else local_name
     return os.path.normpath(relative).replace(os.sep, "/")
@@ -293,54 +313,185 @@ def _nvfp4_global_target(weight_map: dict, scope: str, weight_name: str):
     return None
 
 
+def _declaring_scopes(spec: ShardRunSpec, file_name: str, weight_name: str,
+                      members: Optional[list] = None) -> list:
+    """Return checkpoint scopes whose map declares weight_name in file_name."""
+    if spec.checkpoint_maps is None:
+        return []
+    scopes = members if members is not None else _shard_members(spec, file_name)
+    declaring = []
+    for scope in scopes:
+        if (_scope_map(spec, scope).get(weight_name)
+                == _scope_local_name(file_name, scope)):
+            declaring.append(scope)
+    return declaring
+
+
+def _select_key_scope(spec: ShardRunSpec, file_name: str, weight_name: str,
+                      members: list, owner_scope: str):
+    if spec.checkpoint_maps is None:
+        return owner_scope
+    declaring = _declaring_scopes(spec, file_name, weight_name, members)
+    if owner_scope in declaring:
+        return owner_scope
+    if declaring:
+        return declaring[0]
+    return None
+
+
+def _shared_declared_keys(spec: ShardRunSpec, file_name: str,
+                          members: list) -> dict:
+    declared = {}
+    for scope in members:
+        scoped_map = _scope_map(spec, scope)
+        local_name = _scope_local_name(file_name, scope)
+        for key, local in scoped_map.items():
+            if local != local_name or _is_auxiliary_source_key(key):
+                continue
+            declared.setdefault(key, []).append(scope)
+    return {
+        key: scopes for key, scopes in declared.items() if len(scopes) > 1
+    }
+
+
 def _validate_shared_shard_resolution(spec: ShardRunSpec) -> None:
-    """Reject shared shards whose members resolve different source scale tensors."""
+    """Reject shared shards whose declaring scopes resolve different source scales."""
     if spec.checkpoint_maps is None:
         return
     for file_name, _ in spec.source_files:
         members = _shard_members(spec, file_name)
         if len(members) < 2:
             continue
-        owner_scope = _shard_scope(spec, file_name)
-        owner_map = spec.checkpoint_maps.get(owner_scope)
-        if owner_map is None:
-            owner_map = spec.weight_map
-        for member_scope in members:
-            if member_scope == owner_scope:
-                continue
-            member_map = spec.checkpoint_maps.get(member_scope)
-            if member_map is None:
-                continue
-            member_local = _scope_local_name(file_name, member_scope)
-            member_keys = sorted(
-                key for key, local in member_map.items()
-                if local == member_local and not _is_auxiliary_source_key(key)
-            )
-            for key in member_keys:
-                for kind in SCALE_RULES_BY_KIND:
-                    owner_target = _scale_target(owner_map, owner_scope, key, kind)
-                    member_target = _scale_target(member_map, member_scope, key, kind)
-                    if owner_target != member_target:
-                        raise ValueError(
-                            f"[shared shard] {file_name!r} is shared by scopes "
-                            f"{members!r}, but key {key!r} ({kind}) resolves to "
-                            f"different scale tensors: owner scope {owner_scope!r} "
-                            f"-> {owner_target!r}, member scope {member_scope!r} "
-                            f"-> {member_target!r}. A shared physical shard must "
-                            f"resolve the same source scales for every member; "
-                            f"use separate shards or align the member maps."
-                        )
-                owner_global = _nvfp4_global_target(owner_map, owner_scope, key)
-                member_global = _nvfp4_global_target(member_map, member_scope, key)
-                if owner_global != member_global:
+        declared = _shared_declared_keys(spec, file_name, members)
+        for key, scopes in sorted(declared.items()):
+            for kind in SCALE_RULES_BY_KIND:
+                targets = {
+                    scope: _scale_target(_scope_map(spec, scope), scope, key, kind)
+                    for scope in scopes
+                }
+                if len(set(targets.values())) > 1:
+                    details = ", ".join(
+                        f"scope {scope!r} -> {target!r}"
+                        for scope, target in targets.items()
+                    )
                     raise ValueError(
                         f"[shared shard] {file_name!r} is shared by scopes "
-                        f"{members!r}, but key {key!r} resolves to different nvfp4 "
-                        f"global scales: owner scope {owner_scope!r} -> "
-                        f"{owner_global!r}, member scope {member_scope!r} -> "
-                        f"{member_global!r}. A shared physical shard must resolve "
-                        f"the same source scales for every member."
+                        f"{members!r}, but key {key!r} ({kind}) resolves to "
+                        f"different scale tensors across declaring scopes: "
+                        f"{details}. A shared physical shard must resolve the "
+                        f"same source scales for every member; use separate "
+                        f"shards or align the member maps."
                     )
+            global_targets = {
+                scope: _nvfp4_global_target(_scope_map(spec, scope), scope, key)
+                for scope in scopes
+            }
+            if len(set(global_targets.values())) > 1:
+                details = ", ".join(
+                    f"scope {scope!r} -> {target!r}"
+                    for scope, target in global_targets.items()
+                )
+                raise ValueError(
+                    f"[shared shard] {file_name!r} is shared by scopes "
+                    f"{members!r}, but key {key!r} resolves to different nvfp4 "
+                    f"global scales across declaring scopes: {details}. A shared "
+                    f"physical shard must resolve the same source scales for "
+                    f"every member."
+                )
+
+
+def _validate_shared_shard_output_keys(spec: ShardRunSpec) -> None:
+    """Reject distinct source keys that normalize to the same output key."""
+    if spec.checkpoint_maps is None:
+        return
+    for file_name, resolved_path in spec.source_files:
+        members = _shard_members(spec, file_name)
+        if len(members) < 2:
+            continue
+        owner_scope = _shard_scope(spec, file_name)
+        declared_keys = set()
+        for scope in members:
+            local_name = _scope_local_name(file_name, scope)
+            declared_keys.update(
+                key for key, mapped in _scope_map(spec, scope).items()
+                if mapped == local_name and not _is_auxiliary_source_key(key)
+            )
+        with safe_open(resolved_path, framework="pt", device="cpu") as handle:
+            src_meta = _source_meta(handle, spec)
+        emissions = {}
+        for key in sorted(declared_keys & set(src_meta)):
+            key_scope = _select_key_scope(
+                spec, file_name, key, members, owner_scope)
+            if key_scope is None:
+                continue
+            kwargs = {}
+            if _expected_keys_accepts_weight_map(spec.expected_output_keys):
+                kwargs["weight_map"] = _scope_map(spec, key_scope)
+            output_keys = spec.expected_output_keys(
+                {key: src_meta[key]}, _scope_transform_cfg(spec, key_scope), **kwargs)
+            for output_key in set(output_keys):
+                previous = emissions.get(output_key)
+                if previous is not None and previous[0] != key:
+                    raise ValueError(
+                        f"[shared shard] {file_name!r} has colliding output key "
+                        f"{output_key!r}: source keys {previous[0]!r} (scope "
+                        f"{previous[1]!r}) and {key!r} (scope {key_scope!r}) "
+                        f"normalize to the same output. Use separate shards or "
+                        f"rename the source tensors."
+                    )
+                emissions[output_key] = (key, key_scope)
+
+
+def _validate_shared_shard_layouts(spec: ShardRunSpec) -> None:
+    """Reject shared shards whose declaring scopes plan different output layouts."""
+    if spec.checkpoint_maps is None:
+        return
+    if "_regions" not in spec.transform_cfg:
+        return
+    for file_name, resolved_path in spec.source_files:
+        members = _shard_members(spec, file_name)
+        if len(members) < 2:
+            continue
+        declared = _shared_declared_keys(spec, file_name, members)
+        if not declared:
+            continue
+        with safe_open(resolved_path, framework="pt", device="cpu") as handle:
+            available = set(handle.keys())
+            shapes = {
+                key: list(handle.get_slice(key).get_shape())
+                for key in declared if key in available
+            }
+        for key, scopes in sorted(declared.items()):
+            if key not in shapes:
+                continue
+            signatures = {}
+            for scope in scopes:
+                plan = spec_plan_fn(
+                    key, shapes[key], _scope_transform_cfg(spec, scope),
+                    weight_map=_scope_map(spec, scope))
+                meta = plan.meta or {}
+                signatures[scope] = (
+                    plan.ops,
+                    meta.get("search"),
+                    meta.get("region"),
+                    meta.get("dst"),
+                    meta.get("src"),
+                )
+            baseline = signatures[scopes[0]]
+            if any(signatures[scope] != baseline for scope in scopes[1:]):
+                details = "; ".join(
+                    f"scope {scope!r}: ops={signatures[scope][0]!r} "
+                    f"search={signatures[scope][1]!r}"
+                    for scope in scopes
+                )
+                raise ValueError(
+                    f"[shared shard] {file_name!r} is shared by scopes "
+                    f"{members!r}, but key {key!r} plans different output "
+                    f"layouts per scope: {details}. A shared physical shard "
+                    f"must compile the same ops for every declaring member; "
+                    f"use separate shards or align the per-scope hidden size "
+                    f"or region configuration."
+                )
 
 
 def _shared_member_stats(spec: ShardRunSpec, file_name: str, members: list,
@@ -386,11 +537,15 @@ def _shard_members(spec: ShardRunSpec, file_name: str) -> list:
     return members
 
 
-def _member_output_keys(spec: ShardRunSpec, scope: str, file_name: str,
-                        src_meta: dict, actual_keys) -> set:
+def _scope_output_keys(spec: ShardRunSpec, scope: str, file_name: str,
+                       src_meta: dict) -> set:
     if spec.checkpoint_maps is None:
-        return set()
-    scoped_map = spec.checkpoint_maps.get(scope) or {}
+        kwargs = {}
+        if _expected_keys_accepts_weight_map(spec.expected_output_keys):
+            kwargs["weight_map"] = spec.weight_map
+        return set(spec.expected_output_keys(
+            src_meta, _scope_transform_cfg(spec, scope), **kwargs))
+    scoped_map = _scope_map(spec, scope)
     local_name = _scope_local_name(file_name, scope)
     source_keys = {key for key, value in scoped_map.items()
                    if value == local_name}
@@ -401,9 +556,33 @@ def _member_output_keys(spec: ShardRunSpec, scope: str, file_name: str,
     kwargs = {}
     if _expected_keys_accepts_weight_map(spec.expected_output_keys):
         kwargs["weight_map"] = scoped_map
-    expected = set(spec.expected_output_keys(
+    return set(spec.expected_output_keys(
         scoped_meta, _scope_transform_cfg(spec, scope), **kwargs))
-    return expected & set(actual_keys)
+
+
+def _member_output_keys(spec: ShardRunSpec, scope: str, file_name: str,
+                        src_meta: dict, actual_keys) -> set:
+    if spec.checkpoint_maps is None:
+        return set()
+    return _scope_output_keys(spec, scope, file_name, src_meta) & set(actual_keys)
+
+
+def _expected_output_keys_for_shard(spec: ShardRunSpec, file_name: str,
+                                    src_meta: dict, members: list,
+                                    weight_map: Optional[dict] = None,
+                                    transform_cfg: Optional[dict] = None) -> set:
+    if spec.checkpoint_maps is None:
+        scope = _shard_scope(spec, file_name)
+        if transform_cfg is None:
+            transform_cfg = _scope_transform_cfg(spec, scope)
+        kwargs = {}
+        if _expected_keys_accepts_weight_map(spec.expected_output_keys):
+            kwargs["weight_map"] = weight_map or spec.weight_map
+        return set(spec.expected_output_keys(src_meta, transform_cfg, **kwargs))
+    expected = set()
+    for scope in members:
+        expected |= _scope_output_keys(spec, scope, file_name, src_meta)
+    return expected
 
 
 def _safe_output_path(save_path: str, file_name: str) -> str:
@@ -450,6 +629,8 @@ class ShardEngine:
 
         preflight(spec.source_files, spec.max_shard_bytes_warn)
         _validate_shared_shard_resolution(spec)
+        _validate_shared_shard_output_keys(spec)
+        _validate_shared_shard_layouts(spec)
 
         visible = torch.cuda.device_count() if torch.cuda.is_available() else 0
         n_gpus = spec.num_gpus if spec.num_gpus > 0 else max(1, visible)
@@ -457,7 +638,9 @@ class ShardEngine:
         fp = build_fingerprint(spec.model_path, spec.source_files, spec.transform_cfg,
                                _dequant_id(spec.dequant_map), n_gpus,
                                checkpoint_maps=spec.checkpoint_maps,
-                               shard_owners=spec.shard_owners)
+                               shard_owners=spec.shard_owners,
+                               shard_members=spec.shard_members,
+                               scope_hidden_sizes=_effective_scope_hidden_sizes(spec))
         prev = load_fingerprint(spec.save_path)
 
         resume_mode = (spec.resume and prev is not None
@@ -716,7 +899,7 @@ def _process_shards(rank: int, device_index: int, files: list,
     resumed_counter = _shared_resumed_counter
     is_inline = shared_counter is None
     _setup_worker_logging(use_tqdm_handler=is_inline and _is_interactive())
-    torch.set_default_dtype(torch.bfloat16)
+    prev_default_dtype = torch.get_default_dtype()
     if torch.cuda.is_available():
         torch.cuda.set_device(device_index)
     device = f"cuda:{device_index}" if torch.cuda.is_available() else "cpu"
@@ -741,6 +924,7 @@ def _process_shards(rank: int, device_index: int, files: list,
 
     # Only the main process renders progress to avoid competing stderr output.
     view = _ProgressView(len(files), desc=f"rank{rank}") if is_inline else None
+    torch.set_default_dtype(torch.bfloat16)
     try:
         n = len(files)
         if is_inline:
@@ -779,7 +963,7 @@ def _process_shards(rank: int, device_index: int, files: list,
                     for member_scope in members:
                         member_local = _scope_local_name(file_name, member_scope)
                         member_map = checkpoint_weight_maps.setdefault(member_scope, {})
-                        if member_scope == scope:
+                        if member_scope == scope and len(members) <= 1:
                             member_keys = set(fragment)
                         else:
                             member_keys = _member_output_keys(
@@ -824,11 +1008,9 @@ def _process_shards(rank: int, device_index: int, files: list,
             # Reject plan/execution mismatches before writing, not on the next resume.
             with safe_open(resolved_path, framework="pt") as _s:
                 _src_meta = _source_meta(_s, spec)
-            _ek_kwargs = {}
-            if _expected_keys_accepts_weight_map(spec.expected_output_keys):
-                _ek_kwargs["weight_map"] = shard_weight_map
-            _expected = set(spec.expected_output_keys(
-                _src_meta, scope_cfg, **_ek_kwargs))
+            _expected = _expected_output_keys_for_shard(
+                spec, file_name, _src_meta, members,
+                weight_map=shard_weight_map, transform_cfg=scope_cfg)
             _actual = set(new_state_dict.keys())
             if _actual != _expected:
                 _missing = sorted(_expected - _actual)
@@ -871,7 +1053,7 @@ def _process_shards(rank: int, device_index: int, files: list,
             for member_scope in members:
                 member_local = _scope_local_name(file_name, member_scope)
                 member_map = checkpoint_weight_maps.setdefault(member_scope, {})
-                if member_scope == scope:
+                if member_scope == scope and len(members) <= 1:
                     member_keys = set(new_state_dict)
                 else:
                     member_keys = _member_output_keys(
@@ -894,8 +1076,11 @@ def _process_shards(rank: int, device_index: int, files: list,
         if view is not None:
             view.close()
         _join_write(reraise=False)  # Finish pending writes even when processing fails.
-        ctx.close()
-        close_writer()
+        try:
+            ctx.close()
+            close_writer()
+        finally:
+            torch.set_default_dtype(prev_default_dtype)
 
     return {
         "weight_map": out_weight_map,
@@ -908,15 +1093,45 @@ def _process_shards(rank: int, device_index: int, files: list,
 def _process_one_shard(ctx: ShardContext, spec: ShardRunSpec,
                        file_name: str, resolved_path: str) -> dict:
     new_state_dict: dict = {}
+    emitted_sources: dict = {}
 
-    def _emit(out_name: str, tensor: torch.Tensor) -> None:
+    def _emit(out_name: str, tensor: torch.Tensor, source_name: str) -> None:
+        previous = emitted_sources.get(out_name)
+        if previous is not None:
+            raise ValueError(
+                f"[{file_name}] Output key {out_name!r} is produced by both "
+                f"{previous!r} and {source_name!r}; refusing to overwrite a tensor"
+            )
+        emitted_sources[out_name] = source_name
         # Free GPU memory while satisfying safetensors' contiguous layout requirement.
         new_state_dict[out_name] = tensor.detach().contiguous().cpu()
+
+    owner_scope = _shard_scope(spec, file_name)
+    members = _shard_members(spec, file_name)
+    scope_cfgs: dict = {}
+
+    def _apply_scope(key_scope: str) -> None:
+        scope_cfg = scope_cfgs.get(key_scope)
+        if scope_cfg is None:
+            scope_cfg = _scope_transform_cfg(spec, key_scope)
+            scope_cfgs[key_scope] = scope_cfg
+        ctx.weight_map = _scope_map(spec, key_scope)
+        ctx.transform_cfg = scope_cfg
+        ctx.weight_map_root = os.path.join(spec.model_path, key_scope)
 
     with safe_open(resolved_path, framework="pt", device="cpu") as f:
         local_name = getattr(ctx, "_pending_local_name", None) or file_name
         ctx.begin_shard(local_name, f)
         for weight_name in _weight_keys(f, spec):
+            key_scope = _select_key_scope(
+                spec, file_name, weight_name, members, owner_scope)
+            if key_scope is None:
+                logger.warning(
+                    f"[{file_name}] Skipping {weight_name!r}: no checkpoint scope "
+                    f"index declares it in this shard"
+                )
+                continue
+            _apply_scope(key_scope)
             if spec.lazy_input is not None:
                 sl = f.get_slice(weight_name)
                 shape = list(sl.get_shape())
@@ -925,7 +1140,7 @@ def _process_one_shard(ctx: ShardContext, spec: ShardRunSpec,
                     lazy = LazyWeight(weight_name, shape, sl.get_dtype(), chunk_rows=0)
                     for out_name, tensor in spec.process_tensor(
                             ctx, file_name, weight_name, lazy):
-                        _emit(out_name, tensor)
+                        _emit(out_name, tensor, weight_name)
                     ctx.bump("processed_tensors")
                     ctx.attribute_stats(weight_name)
                     continue
@@ -942,7 +1157,7 @@ def _process_one_shard(ctx: ShardContext, spec: ShardRunSpec,
                 )
                 for out_name, tensor in spec.process_tensor(
                         ctx, file_name, weight_name, lazy):
-                    _emit(out_name, tensor)
+                    _emit(out_name, tensor, weight_name)
                 ctx.bump("processed_tensors")
                 ctx.bump("streamed_tensors")
                 ctx.attribute_stats(weight_name)
@@ -957,7 +1172,7 @@ def _process_one_shard(ctx: ShardContext, spec: ShardRunSpec,
                 del raw
 
             for out_name, tensor in spec.process_tensor(ctx, file_name, weight_name, weight):
-                _emit(out_name, tensor)
+                _emit(out_name, tensor, weight_name)
             ctx.bump("processed_tensors")
             ctx.attribute_stats(weight_name)
             del weight
@@ -1010,13 +1225,9 @@ def _try_resume_shard(src_path: str, out_path: str, file_name: str,
 
         with safe_open(src_path, framework="pt") as s:
             src_meta = _source_meta(s, spec)
-        ek_kwargs = {}
-        if _expected_keys_accepts_weight_map(spec.expected_output_keys):
-            ek_kwargs["weight_map"] = weight_map or spec.weight_map
-        if transform_cfg is None:
-            transform_cfg = _scope_transform_cfg(spec, _shard_scope(spec, file_name))
-        expected = set(spec.expected_output_keys(
-            src_meta, transform_cfg, **ek_kwargs))
+        expected = _expected_output_keys_for_shard(
+            spec, file_name, src_meta, _shard_members(spec, file_name),
+            weight_map=weight_map, transform_cfg=transform_cfg)
 
         with safe_open(out_path, framework="pt") as o:
             if set(o.keys()) != expected:

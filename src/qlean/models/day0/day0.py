@@ -21,8 +21,6 @@ class day0Model(Model):
     def load_model(self, model_args: ModelArguments):
         logger.debug("day0: load model")
         weight_files = []
-        # Legacy modifiers only rewrite the root index/config; nested checkpoints
-        # must be handled by GeneralQuantEngineModifier's scoped export instead.
         model_files = get_checkpoint_files(self.path, recursive=False)
         for file_path, resolved_path in model_files:
             if is_weights_file(file_path) and file_path.endswith(".safetensors"):
