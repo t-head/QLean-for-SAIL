@@ -74,9 +74,21 @@ def install_packages(packages: List[str]):
 def preprocess_model(model):
     return model
 
+def _drop_region_search_fields(region: dict, new_dst: str) -> None:
+    from qlean.modifiers_engine._runtime.region_router import (
+        FP8_SEARCH_DSTS, REGION_SEARCH_FIELDS,
+    )
+    if str(new_dst).upper() in FP8_SEARCH_DSTS:
+        return
+    for field in sorted(REGION_SEARCH_FIELDS):
+        if field in region:
+            region.pop(field)
+            logger.info(f"Removed '{field}' because dst was rewritten to '{new_dst}'")
+
+
 def update_scheme(data, new_value):
     if isinstance(data, dict):
-        for key, value in data.items():
+        for key, value in list(data.items()):
             # MXFP4 recipes define fixed per-region mixed-precision targets.
             update_dst = (
                 key == "dst" and new_value != "MXFP4"
@@ -86,6 +98,8 @@ def update_scheme(data, new_value):
             if key in ("scheme", "primary_scheme") or update_dst:
                 data[key] = new_value
                 logger.info(f"Updated '{key}' from '{value}' to '{new_value}'")
+                if update_dst:
+                    _drop_region_search_fields(data, new_value)
             else:
                 update_scheme(value, new_value)
     elif isinstance(data, list):

@@ -51,11 +51,15 @@ def copy_model_assets(model_path: str, save_path: str) -> None:
     for root, dirs, filenames in os.walk(source):
         root_path = Path(root)
         excluded_names = excluded | root_excluded if root_path == source else excluded
-        dirs[:] = [name for name in dirs if name not in excluded_names]
+        dirs[:] = [
+            name for name in dirs
+            if name not in excluded_names and not name.startswith(".")
+        ]
         target_dir = target / root_path.relative_to(source)
         target_dir.mkdir(parents=True, exist_ok=True)
         for filename in filenames:
-            if filename.endswith(".safetensors") or filename in excluded_names:
+            if (filename.endswith(".safetensors") or filename in excluded_names
+                    or filename.startswith(".")):
                 continue
             shutil.copy2(root_path / filename, target_dir / filename)
     logger.info(f"non-weight files copied to {save_path}")
@@ -85,74 +89,116 @@ def _scope_quant_config_to_tensors(
     return scoped
 
 
-def sync_nested_checkpoint_metadata(model_path: str, save_path: str, *,
-                                    preserve_source_config: bool = False) -> None:
-    """Synchronize configs using the independently written checkpoint indexes."""
-    source = Path(model_path)
-    target = Path(save_path)
-    with (target / "config.json").open("r", encoding="utf-8") as f:
-        root_config = json.load(f)
-    expert_ignore_aliases = sglang_expert_ignore_aliases(root_config)
-    layout = discover_source_layout(model_path)
+def _write_json(path: Path, data: dict) -> None:
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False, sort_keys=True)
 
+
+def finalize_checkpoint_configs(
+    model_path: str,
+    save_path: str,
+    root_config: dict,
+    *,
+    stats_by_scope: dict,
+    weight_maps_by_scope: dict,
+    write_quant_config: Callable[[str, dict], None],
+    update_root_text_quant_config: bool = False,
+    finalize_root_config: Optional[Callable[[str], None]] = None,
+    preserve_source_config: bool = False,
+) -> None:
+    """Write root and nested checkpoint configs from their own per-scope statistics."""
+    target = Path(save_path)
+    root_file = target / "config.json"
+    _write_json(root_file, root_config)
+    if preserve_source_config:
+        return
+
+    root_map = weight_maps_by_scope.get("", {})
+    write_quant_config(str(root_file), stats_by_scope.get("", {}))
+    if update_root_text_quant_config:
+        with root_file.open("r", encoding="utf-8") as f:
+            config = json.load(f)
+        if "quantization_config" in config and isinstance(config.get("text_config"), dict):
+            config["text_config"]["quantization_config"] = deepcopy(config["quantization_config"])
+            _write_json(root_file, config)
+    if finalize_root_config is not None:
+        finalize_root_config(str(root_file))
+
+    with root_file.open("r", encoding="utf-8") as f:
+        root_final = json.load(f)
+    expert_ignore_aliases = sglang_expert_ignore_aliases(root_final)
+    for key in (None, "text_config"):
+        section = root_final if key is None else root_final.get(key)
+        if not isinstance(section, dict) or "quantization_config" not in section:
+            continue
+        section["quantization_config"] = _scope_quant_config_to_tensors(
+            section["quantization_config"], root_map, expert_ignore_aliases,
+        )
+    _write_json(root_file, root_final)
+
+    root_quant = root_final.get("quantization_config")
+    if not isinstance(root_quant, dict):
+        root_quant = None
+    layout = discover_source_layout(model_path)
     for scope in sorted(layout.checkpoint_maps):
         if not scope:
             continue
-        relative_dir = Path(scope)
-        output_index = target / relative_dir / "model.safetensors.index.json"
-        if output_index.is_file():
-            with output_index.open("r", encoding="utf-8") as f:
-                nested_map = json.load(f)["weight_map"]
-        else:
-            nested_map = {}
+        output_map = weight_maps_by_scope.get(scope, {})
         independently_owned = any(
             owner == scope for owner in layout.shard_owners.values()
         )
-        if independently_owned and not nested_map:
+        if independently_owned and not output_map:
             raise ValueError(f"Nested checkpoint {scope!r} has no output shards")
-        if not nested_map or preserve_source_config:
+        if not output_map:
             continue
 
-        output_config = target / relative_dir / "config.json"
-        with output_config.open("r", encoding="utf-8") as f:
-            config = json.load(f)
+        nested_file = target / scope / "config.json"
+        with nested_file.open("r", encoding="utf-8") as f:
+            nested_config = json.load(f)
+        nested_text = nested_config.get("text_config")
+        nested_text_quant = (
+            isinstance(nested_text, dict) and "quantization_config" in nested_text
+        )
+        nested_config.pop("quantization_config", None)
+        if isinstance(nested_text, dict):
+            nested_text.pop("quantization_config", None)
+        _write_json(nested_file, nested_config)
+
+        write_quant_config(str(nested_file), stats_by_scope.get(scope, {}))
+        with nested_file.open("r", encoding="utf-8") as f:
+            nested_config = json.load(f)
+        if nested_text_quant and isinstance(nested_config.get("text_config"), dict):
+            text_section = nested_config["text_config"]
+            template = nested_config.get("quantization_config")
+            if template is None:
+                root_text = root_final.get("text_config")
+                template = (root_text.get("quantization_config")
+                            if isinstance(root_text, dict) else None)
+                if template is None:
+                    template = root_quant
+            if template is not None:
+                text_section["quantization_config"] = deepcopy(template)
+            else:
+                text_section.pop("quantization_config", None)
+
         for key in (None, "text_config"):
-            section = config if key is None else config.get(key)
-            root_section = root_config if key is None else root_config.get(key)
+            section = nested_config if key is None else nested_config.get("text_config")
+            root_section = root_final if key is None else root_final.get("text_config")
             if not isinstance(section, dict):
                 continue
-            sync_quant_config = key is None or "quantization_config" in section
-            if (sync_quant_config and isinstance(root_section, dict)
-                    and "quantization_config" in root_section):
-                section["quantization_config"] = _scope_quant_config_to_tensors(
-                    root_section["quantization_config"], nested_map,
-                    expert_ignore_aliases,
-                )
-            elif sync_quant_config:
-                section.pop("quantization_config", None)
             if isinstance(root_section, dict) and "expert_dtype" in root_section:
                 section["expert_dtype"] = root_section["expert_dtype"]
             else:
                 section.pop("expert_dtype", None)
-        with output_config.open("w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2, ensure_ascii=False, sort_keys=True)
-
-    if preserve_source_config:
-        return
-    index_path = target / "model.safetensors.index.json"
-    with index_path.open("r", encoding="utf-8") as f:
-        root_index = json.load(f)
-    root_map = root_index["weight_map"]
-    for key in (None, "text_config"):
-        section = root_config if key is None else root_config.get(key)
-        if not isinstance(section, dict) or "quantization_config" not in section:
-            continue
-        section["quantization_config"] = _scope_quant_config_to_tensors(
-            section["quantization_config"], root_map,
-            expert_ignore_aliases,
-        )
-    with (target / "config.json").open("w", encoding="utf-8") as f:
-        json.dump(root_config, f, indent=2, ensure_ascii=False, sort_keys=True)
+            quant_config = section.get("quantization_config")
+            if root_quant is not None and isinstance(quant_config, dict):
+                if "expert_dtype" in root_quant:
+                    quant_config["expert_dtype"] = root_quant["expert_dtype"]
+            if isinstance(quant_config, dict):
+                section["quantization_config"] = _scope_quant_config_to_tensors(
+                    quant_config, output_map, expert_ignore_aliases,
+                )
+        _write_json(nested_file, nested_config)
 
 
 def _default_finalize(save_path, stats, transform_cfg):

@@ -141,6 +141,12 @@ def test_checkpoint_discovery_recurses_into_dspark(tmp_path, tensor_factory):
     )
     (tmp_path / ".cache").mkdir()
     save_file({"cached.weight": tensor_factory((1, 1))}, str(tmp_path / ".cache" / "cached.safetensors"))
+    (tmp_path / "dspark" / ".hidden").mkdir()
+    save_file(
+        {"hidden.weight": tensor_factory((1, 1))},
+        str(tmp_path / "dspark" / ".hidden" / "hidden.safetensors"),
+    )
+    (tmp_path / "dspark" / ".hidden.txt").write_text("hidden")
 
     files = get_checkpoint_files(tmp_path)
     weights = [(name, resolved) for name, resolved in files if name.endswith(".safetensors")]
@@ -151,18 +157,50 @@ def test_checkpoint_discovery_recurses_into_dspark(tmp_path, tensor_factory):
     ]
 
 
-def test_scale_scan_preserves_nested_shard_path(tmp_path, tensor_factory):
+def test_copy_necessary_files_skips_hidden_entries(tmp_path, tensor_factory):
+    from safetensors.torch import save_file
+    from qlean.modifiers.utils import copy_necessary_files
+
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"w": tensor_factory((1, 1))}, str(source / "model.safetensors"))
+    (source / "config.json").write_text("{}")
+    (source / "model.safetensors.index.json").write_text("{}")
+    (source / "tokenizer.json").write_text("{}")
+    (source / "nested").mkdir()
+    (source / "nested" / "tokenizer.json").write_text("{}")
+    (source / ".cache").mkdir()
+    (source / ".cache" / "ignored.json").write_text("{}")
+    (source / ".hidden.txt").write_text("hidden")
+
+    output = tmp_path / "output"
+    copy_necessary_files(str(source), str(output))
+    copied = sorted(
+        path.relative_to(output).as_posix()
+        for path in output.rglob("*") if path.is_file()
+    )
+    assert copied == [
+        "config.json", "model.safetensors.index.json",
+        "nested/tokenizer.json", "tokenizer.json",
+    ]
+
+
+def test_scale_scan_ignores_nested_shard_path(tmp_path, tensor_factory):
     from safetensors.torch import save_file
     from qlean.modifiers.utils import ensure_scales_in_weight_map
 
+    save_file(
+        {"root.weight": tensor_factory((1, 1))},
+        str(tmp_path / "model.safetensors"),
+    )
     (tmp_path / "dspark").mkdir()
     save_file(
         {"x.weight_scale_inv": tensor_factory((1, 1))},
         str(tmp_path / "dspark" / "model-dspark.safetensors"),
     )
-    weight_map = {}
+    weight_map = {"root.weight": "model.safetensors"}
     ensure_scales_in_weight_map(weight_map, str(tmp_path))
-    assert weight_map == {"x.weight_scale_inv": "dspark/model-dspark.safetensors"}
+    assert weight_map == {"root.weight": "model.safetensors"}
 
 
 def test_legacy_day0_loads_only_top_level_shards(tmp_path, tensor_factory):

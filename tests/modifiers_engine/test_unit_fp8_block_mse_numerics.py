@@ -78,8 +78,8 @@ def test_mse_wide_grid_dtype_experts_and_absmax_bound(dtype_name, batched, grid)
         weight = torch.stack((weight, -weight * 2))
     before = weight.clone()
     low, high, step = grid
-    cfg = dict(scale_search="mse", fp8_mse_divisor_min=low,
-               fp8_mse_divisor_max=high, fp8_mse_divisor_step=step)
+    cfg = dict(scale_search="mse", mse_divisor_min=low,
+               mse_divisor_max=high, mse_divisor_step=step)
 
     codes, scale = weight_quant(weight, "FP8_BLOCK", cfg)
     abs_codes, abs_scale = weight_quant(weight, "FP8_BLOCK")
@@ -127,8 +127,8 @@ def test_execute_op_routes_mse_cfg(tensor_factory):
     from qlean.modifiers_engine._runtime.plan import execute_op
 
     weight = tensor_factory((128, 256), seed=5)
-    cfg = dict(scale_search="mse", fp8_mse_divisor_min=224.0,
-               fp8_mse_divisor_max=448.0, fp8_mse_divisor_step=8.0)
+    cfg = dict(scale_search="mse", mse_divisor_min=224.0,
+               mse_divisor_max=448.0, mse_divisor_step=8.0)
     op = ("quant", "module.weight", "FP8_BLOCK")
     produced = dict(execute_op(op, weight, cfg))
     qw, qs = weight_quant(weight, "FP8_BLOCK", cfg)
@@ -138,13 +138,13 @@ def test_execute_op_routes_mse_cfg(tensor_factory):
 
 
 @pytest.mark.parametrize("cfg, message", [
-    ({"scale_search": "mse"}, "requires transform_cfg fields"),
-    ({"scale_search": "mse", "fp8_mse_divisor_min": 0, "fp8_mse_divisor_max": 448,
-      "fp8_mse_divisor_step": 8}, "Invalid MSE fp8 divisor grid"),
-    ({"scale_search": "mse", "fp8_mse_divisor_min": 448, "fp8_mse_divisor_max": 224,
-      "fp8_mse_divisor_step": 8}, "Invalid MSE fp8 divisor grid"),
-    ({"scale_search": "mse", "fp8_mse_divisor_min": 224, "fp8_mse_divisor_max": 448,
-      "fp8_mse_divisor_step": 0}, "Invalid MSE fp8 divisor grid"),
+    ({"scale_search": "mse"}, "requires mse_divisor_min"),
+    ({"scale_search": "mse", "mse_divisor_min": 0, "mse_divisor_max": 448,
+      "mse_divisor_step": 8}, "Invalid MSE fp8 divisor grid"),
+    ({"scale_search": "mse", "mse_divisor_min": 448, "mse_divisor_max": 224,
+      "mse_divisor_step": 8}, "Invalid MSE fp8 divisor grid"),
+    ({"scale_search": "mse", "mse_divisor_min": 224, "mse_divisor_max": 448,
+      "mse_divisor_step": 0}, "Invalid MSE fp8 divisor grid"),
 ])
 def test_invalid_search_configuration_fails(tensor_factory, cfg, message):
     from qlean.modifiers.utils import weight_quant
@@ -167,17 +167,3 @@ def test_non_block_multiple_shape_fails(tensor_factory, shape):
 
     with pytest.raises(ValueError, match="multiples of 128"):
         fp8_block_weight_quant_mse(tensor_factory(shape), 224.0, 448.0, 8.0)
-
-
-def test_default_grid_is_theoretical_mxfp8_range():
-    """Default grid includes every reachable optimal divisor for MXFP8 requantization."""
-    from qlean.modifiers_engine.generalQuantEngine.base import GeneralQuantEngineModifier
-
-    fields = GeneralQuantEngineModifier.model_fields
-    low = fields["fp8_mse_divisor_min"].default
-    high = fields["fp8_mse_divisor_max"].default
-    step = fields["fp8_mse_divisor_step"].default
-    assert (low, high, step) == (240.0, 448.0, 16.0)
-    grid = {low + i * step for i in range(round((high - low) / step) + 1)}
-    # Reachable MXFP8 optima under the upstream E8M0 scale rule.
-    assert {240.0, 256.0, 288.0, 320.0, 352.0, 384.0, 416.0, 448.0} <= grid

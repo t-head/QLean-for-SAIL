@@ -105,6 +105,11 @@ quant_stage:
 | `src` | `bf16` | Source format: `bf16` \| `fp8_block` \| `nvfp4` \| `int4` \| `mxfp4` \| `mxfp8`, case-insensitive |
 | `dst` | copy | Target format: `W8A8` \| `FP8_BLOCK` \| `FP8_DYNAMIC` \| `MXFP4` \| `NVFP4` \| `bf16` \| `passthrough` (see the rules below for what omitting it means) |
 | `when` | `always` | `always` \| `has_source_scale` \| `no_source_scale`. Narrows the region to tensors whose source does / does not carry scale metadata — e.g. `when: has_source_scale` lets one region act on FP8 tensors (which ship a scale key) |
+| `scale_search` | `absmax` | `absmax` \| `mse`. FP8 targets only (`dst: FP8_DYNAMIC` or `dst: FP8_BLOCK`); `mse` enables the per-row/per-block MSE divisor search (mse-direct) |
+| `mse_divisor_min` | — | Required when `scale_search: mse`; lower bound of the MSE divisor grid, `> 0` |
+| `mse_divisor_max` | — | Required when `scale_search: mse`; inclusive upper bound, `>= min` |
+| `mse_divisor_step` | — | Required when `scale_search: mse`; grid step, `> 0` |
+| `mse_refine_step` | — | Optional for `scale_search: mse`; `>= 0`. Positive values refine each coarse optimum at this resolution; `0` or omitted disables the two-stage refinement |
 
 Beyond these, a region supports a few advanced reshape knobs (`transpose`, `split_gate_up`, `expert_mode`, `chunked`); see [`examples/EngineFullReference.yaml`](../examples/EngineFullReference.yaml).
 
@@ -114,6 +119,7 @@ Rules the engine enforces:
 - Every non-fallback region must match at least one tensor, otherwise the run aborts.
 - Omitting `dst` copies the tensor unchanged, which is valid **only for a `bf16` source** (a quantized source with no `dst` raises "missing dst for non-bf16 source"). To emit BF16 from a quantized source, set `dst: bf16`.
 - `dst: passthrough` keeps the packed bytes and the source scale instead of dequant→requant; valid only for `bf16`, `fp8_block`, `mxfp4`, `mxfp8` sources, and it cannot be combined with `transpose: true`, `split_gate_up`, or `expert_mode: unpack`.
+- Scale-search fields (`scale_search`, `mse_divisor_*`, `mse_refine_step`) are valid only on `dst: FP8_DYNAMIC` / `dst: FP8_BLOCK` regions. `scale_search: mse` requires an explicit `mse_divisor_min/max/step` grid, and `mse_*` fields without `scale_search: mse` are rejected. These fields are part of the recipe fingerprint.
 
 ## Basic Recipe
 
@@ -185,6 +191,38 @@ qlean --model_name ZhipuAI/GLM-5.3-Flash \
       --model_path /path/to/GLM-5.3-Flash \
       --save_path /path/to/GLM-5.3-Flash-mixed \
       --recipe /path/to/recipe.yaml
+```
+
+## FP8 MSE-Direct Scale Search (Per Region)
+
+`FP8_DYNAMIC` and `FP8_BLOCK` regions can enable the MSE divisor search independently, with a grid tuned to their source format (NVFP4 sources often use a finer grid or `mse_refine_step`, MXFP8 sources generally do not need refinement).
+
+```yaml
+quant_stage:
+  quantization_modifiers:
+    GeneralQuantEngineModifier:
+      primary_scheme: FP8_DYNAMIC
+      sglang_wa: false
+      regions:
+        - name: experts             # NVFP4 -> FP8_DYNAMIC
+          match: "*.experts.*.weight_packed"
+          src: NVFP4
+          dst: FP8_DYNAMIC
+          scale_search: mse        # Required grid below; no implicit defaults.
+          mse_divisor_min: 224.0
+          mse_divisor_max: 448.0
+          mse_divisor_step: 8.0
+          mse_refine_step: 0.25    # Optional; 0 or omitted disables refinement.
+        - name: attn                # MXFP8 -> FP8_DYNAMIC
+          match: "*.self_attn.*.weight"
+          src: MXFP8
+          dst: FP8_DYNAMIC
+          scale_search: mse
+          mse_divisor_min: 240.0
+          mse_divisor_max: 448.0
+          mse_divisor_step: 16.0
+        - name: fallback
+          match: "*"
 ```
 
 ## Checking What Ran

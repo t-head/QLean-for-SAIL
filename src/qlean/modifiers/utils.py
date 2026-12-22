@@ -65,16 +65,18 @@ def find_scale_name(weight_name: str, weight_map: dict) -> str | None:
     return None
 
 def ensure_scales_in_weight_map(weight_map: dict, model_path: str) -> None:
-    """If weight_map has no scale entries, scan the safetensors files under model_path to fill them in."""
+    """If weight_map has no scale entries, scan top-level shards under model_path to fill them in.
+
+    Nested checkpoints are independent namespaces handled by engine scoped discovery;
+    legacy modifiers only load top-level shards.
+    """
     SCALE_SUFFIXES = ("input_scale", "weight_scale", "weight_scale_2", "scale_inv", "_global_scale")
     has_scale = any(name.endswith(SCALE_SUFFIXES) for name in weight_map)
     if has_scale:
         return
 
-    logger.info("Scanning weight files for scales")
-    safetensor_files = sorted(glob(
-        os.path.join(model_path, "**", "*.safetensors"), recursive=True,
-    ))
+    logger.info("Scanning top-level weight files for scales")
+    safetensor_files = sorted(glob(os.path.join(model_path, "*.safetensors")))
     for st_file in safetensor_files:
         file_name = os.path.relpath(st_file, model_path)
         with safe_open(st_file, framework="pt", device="cpu") as sf:
@@ -157,7 +159,8 @@ def _fp8_mse_divisor_search(
             # Preserve the float32 fast path for ordinary values, but do not let
             # finite large inputs turn every candidate into an inf/inf tie.
             stable_dequantized = (
-                quantized[overflow].double() * scale_expanded[overflow].double()
+                quantized.float()[overflow].double()
+                * scale_expanded[overflow].double()
             )
             stable_error = groups[overflow].double() - stable_dequantized
             stable_mse = stable_error.square().mean(dim=1)
@@ -336,41 +339,39 @@ def int8_block_weight_quant(weight: torch.Tensor) -> tuple[torch.Tensor, torch.T
     return y, s
 
 def _fp8_channel_weight_quant_for_cfg(tensor: torch.Tensor, cfg: dict | None):
-    """Route FP8 channelwise quantization by scale_search: absmax (default) | mse."""
+    """Route FP8 channelwise quantization by scale_search: absmax (default) | mse (per-region cfg)."""
     if cfg is None or cfg.get("scale_search", "absmax") != "mse":
         return fp8_channel_weight_quant(tensor)
     try:
-        divisor_min = cfg["fp8_mse_divisor_min"]
-        divisor_max = cfg["fp8_mse_divisor_max"]
-        divisor_step = cfg["fp8_mse_divisor_step"]
+        divisor_min = cfg["mse_divisor_min"]
+        divisor_max = cfg["mse_divisor_max"]
+        divisor_step = cfg["mse_divisor_step"]
     except KeyError as exc:
         raise ValueError(
-            "scale_search='mse' requires transform_cfg fields "
-            "fp8_mse_divisor_min, fp8_mse_divisor_max, fp8_mse_divisor_step "
-            "for FP8_DYNAMIC regions"
+            "scale_search='mse' requires mse_divisor_min, mse_divisor_max, "
+            "mse_divisor_step for FP8_DYNAMIC regions"
         ) from exc
     return fp8_channel_weight_quant_mse(
         tensor, divisor_min, divisor_max, divisor_step,
-        refine_step=cfg.get("fp8_mse_refine_step") or None,
+        refine_step=cfg.get("mse_refine_step") or None,
     )
 
 def _fp8_block_weight_quant_for_cfg(tensor: torch.Tensor, cfg: dict | None):
-    """Route FP8 blockwise quantization by scale_search: absmax (default) | mse."""
+    """Route FP8 blockwise quantization by scale_search: absmax (default) | mse (per-region cfg)."""
     if cfg is None or cfg.get("scale_search", "absmax") != "mse":
         return fp8_block_weight_quant(tensor)
     try:
-        divisor_min = cfg["fp8_mse_divisor_min"]
-        divisor_max = cfg["fp8_mse_divisor_max"]
-        divisor_step = cfg["fp8_mse_divisor_step"]
+        divisor_min = cfg["mse_divisor_min"]
+        divisor_max = cfg["mse_divisor_max"]
+        divisor_step = cfg["mse_divisor_step"]
     except KeyError as exc:
         raise ValueError(
-            "scale_search='mse' requires transform_cfg fields "
-            "fp8_mse_divisor_min, fp8_mse_divisor_max, fp8_mse_divisor_step "
-            "for FP8_BLOCK regions"
+            "scale_search='mse' requires mse_divisor_min, mse_divisor_max, "
+            "mse_divisor_step for FP8_BLOCK regions"
         ) from exc
     return fp8_block_weight_quant_mse(
         tensor, divisor_min, divisor_max, divisor_step,
-        refine_step=cfg.get("fp8_mse_refine_step") or None,
+        refine_step=cfg.get("mse_refine_step") or None,
     )
 
 def weight_quant_2D(tensor: torch.Tensor, scheme_name: str, cfg: dict | None = None):
@@ -534,12 +535,14 @@ def copy_necessary_files(src_dir: str, dst_dir: str):
         exclude_names = {"README.md", "LICENSE", "safetensors-md5sum.txt", "hf_quant_config.json"}
         files = []
         for root, dirs, filenames in os.walk(path):
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
             root_path = Path(root)
             rel_dir = root_path.relative_to(path)
             if rel_dir != Path("."):
                 os.makedirs(Path(dst_dir) / rel_dir, exist_ok=True)
             for filename in filenames:
-                if filename.endswith(".safetensors") or filename in exclude_names:
+                if (filename.endswith(".safetensors") or filename in exclude_names
+                        or filename.startswith(".")):
                     continue
                 files.append(root_path / filename)
         return files

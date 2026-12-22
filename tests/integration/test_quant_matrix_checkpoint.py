@@ -195,20 +195,20 @@ def test_supported_dequant_quant_matrix(checkpoint_factory, build_conversion, re
 
 @pytest.mark.cpu
 def test_fp8_block_mse_direct_end_to_end(checkpoint_factory, build_conversion, recipe_factory):
-    """FP8_BLOCK + scale_search=mse passes engine validation and stores searched scales."""
+    """FP8_BLOCK region with scale_search=mse stores searched scales."""
     import torch
     from qlean.args import OtherArguments
     from qlean.modifiers.utils import weight_quant
 
     case = checkpoint_factory(src="bf16", src_shape=(128, 256), text_quant=True)
     source = case.source
-    grid = dict(fp8_mse_divisor_min=224.0, fp8_mse_divisor_max=448.0, fp8_mse_divisor_step=8.0)
+    grid = dict(mse_divisor_min=224.0, mse_divisor_max=448.0, mse_divisor_step=8.0)
     recipe = recipe_factory(
-        regions=[{"name": "weights", "match": source.name, "src": "bf16", "dst": "FP8_BLOCK"},
+        regions=[{"name": "weights", "match": source.name, "src": "bf16", "dst": "FP8_BLOCK",
+                  "scale_search": "mse", **grid},
                  {"name": "fallback", "match": "*"}],
         num_gpus=1, resume=False, sglang_wa=False, scale_naming="underscore",
         dequant_dtype="fp32", dequant_block_size=128, int4_group_size=32, nvfp4_group_size=16,
-        scale_search="mse", **grid,
         config_writer="compressed_tensors", primary_scheme="FP8_BLOCK", verify="bound")
     conversion = build_conversion(case, custom_recipe=recipe)
     conversion.compressor.post_train(OtherArguments())
@@ -229,7 +229,7 @@ def test_fp8_block_mse_direct_end_to_end(checkpoint_factory, build_conversion, r
 @pytest.mark.cpu
 def test_fp8_channel_mse_two_stage_end_to_end(checkpoint_factory, build_conversion, recipe_factory,
                                               monkeypatch):
-    """NVFP4 -> FP8_DYNAMIC with fp8_mse_refine_step reaches weight_quant via transform_cfg."""
+    """NVFP4 -> FP8_DYNAMIC region mse_refine_step reaches weight_quant via meta search."""
     import torch
     from qlean.args import OtherArguments
     from qlean.modifiers import utils as quant_utils
@@ -246,20 +246,20 @@ def test_fp8_channel_mse_two_stage_end_to_end(checkpoint_factory, build_conversi
     monkeypatch.setattr(quant_utils, "fp8_channel_weight_quant_mse", spy)
     case = checkpoint_factory(src="nvfp4", src_shape=(128, 128), text_quant=True)
     source = case.source
-    grid = dict(fp8_mse_divisor_min=224.0, fp8_mse_divisor_max=448.0, fp8_mse_divisor_step=8.0)
+    grid = dict(mse_divisor_min=224.0, mse_divisor_max=448.0, mse_divisor_step=8.0)
     recipe = recipe_factory(
-        regions=[{"name": "weights", "match": source.name, "src": "nvfp4", "dst": "FP8_DYNAMIC"},
+        regions=[{"name": "weights", "match": source.name, "src": "nvfp4", "dst": "FP8_DYNAMIC",
+                  "scale_search": "mse", "mse_refine_step": 0.25, **grid},
                  {"name": "fallback", "match": "*"}],
         num_gpus=1, resume=False, sglang_wa=False, scale_naming="underscore",
         dequant_dtype="fp32", dequant_block_size=128, int4_group_size=32, nvfp4_group_size=16,
-        scale_search="mse", fp8_mse_refine_step=0.25, **grid,
         config_writer="compressed_tensors", primary_scheme="FP8_DYNAMIC", verify="bound")
     conversion = build_conversion(case, custom_recipe=recipe)
     conversion.compressor.post_train(OtherArguments())
     tensors = _read_outputs(case)
 
     reference = source.reference.float()
-    cfg = dict(scale_search="mse", fp8_mse_refine_step=0.25, **grid)
+    cfg = dict(scale_search="mse", mse_refine_step=0.25, **grid)
     qw, qs = weight_quant(reference, "FP8_DYNAMIC", cfg)
     assert torch.equal(_bytes(tensors["x.weight"]), _bytes(qw))
     assert torch.equal(_bytes(tensors["x.weight_scale"]), _bytes(qs))

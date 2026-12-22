@@ -217,8 +217,8 @@ def _int4_channel_weight_quant_for_cfg(
         divisor_step = cfg["mse_divisor_step"]
     except KeyError as exc:
         raise ValueError(
-            "scale_search='mse' requires transform_cfg fields "
-            "mse_divisor_min, mse_divisor_max, mse_divisor_step"
+            "scale_search='mse' requires mse_divisor_min, mse_divisor_max, "
+            "mse_divisor_step"
         ) from exc
     return _int4_channel_weight_quant_mse(
         tensor, divisor_min, divisor_max, divisor_step
@@ -485,6 +485,9 @@ def make_hooks(plan_fn: Callable, *, on_plan: Optional[Callable] = None,
 
     accepts_weight_map = _plan_accepts_weight_map(plan_fn)
     accepts_decoded_shape = _plan_accepts_param(plan_fn, "decoded_shape")
+    verify_accepts_search = (
+        verify is not None and _plan_accepts_param(verify, "search")
+    )
 
     return (
         partial(
@@ -494,6 +497,7 @@ def make_hooks(plan_fn: Callable, *, on_plan: Optional[Callable] = None,
             accepts_weight_map=accepts_weight_map,
             accepts_decoded_shape=accepts_decoded_shape,
             verify_fn=verify,
+            verify_accepts_search=verify_accepts_search,
         ),
         partial(
             _generic_expected_output_keys,
@@ -503,9 +507,16 @@ def make_hooks(plan_fn: Callable, *, on_plan: Optional[Callable] = None,
     )
 
 
+def _plan_op_cfg(plan: Plan, ctx) -> dict:
+    """Per-plan quant cfg from ``Plan.meta['search']``; else ``transform_cfg``."""
+    search = (plan.meta or {}).get("search")
+    return ctx.transform_cfg if search is None else search
+
+
 def _generic_process_tensor(
     ctx, file_name, name, weight, *, plan_fn, on_plan, accepts_weight_map: bool,
     accepts_decoded_shape: bool = False, verify_fn=None,
+    verify_accepts_search: bool = False,
 ):
     kwargs = {"weight_map": ctx.weight_map} if accepts_weight_map else {}
     if accepts_decoded_shape:
@@ -518,14 +529,19 @@ def _generic_process_tensor(
             weight = ctx.get_tensor_cpu(name)
         else:
             return _stream_row_wise_quant(ctx, name, weight, plan)
+    op_cfg = _plan_op_cfg(plan, ctx)
     out = []
     for op in plan.ops:
-        produced = execute_op(op, weight, ctx.transform_cfg, ctx,
+        produced = execute_op(op, weight, op_cfg, ctx,
                               src_name=name)
         if verify_fn is not None:
             # Verification must not mutate outputs or abort quantization, even on sidecar I/O failure.
             try:
-                verify_fn(op, weight, produced, ctx, file_name, name)
+                if verify_accepts_search:
+                    verify_fn(op, weight, produced, ctx, file_name, name,
+                              search=(plan.meta or {}).get("search"))
+                else:
+                    verify_fn(op, weight, produced, ctx, file_name, name)
             except Exception:
                 logger.exception("[verify] verify_fn failed; skipping verification")
         out.extend(produced)
@@ -586,13 +602,14 @@ def _stream_row_wise_quant(ctx, name, weight: LazyWeight, plan: Plan) -> list:
     out_buf = None
     scale_buf = None
     chunk_rows = weight.chunk_rows
+    op_cfg = _plan_op_cfg(plan, ctx)
     for a in range(0, M, chunk_rows):
         b = min(a + chunk_rows, M)
         w = ctx.get_slice(name, a, b)
         # Do not cast source scales to float: the MX kernel consumes raw e8m0 bytes.
         s = ctx.get_slice(src_scale, a, b)
         wf = dequantize_mxfp8(w, s, target_dtype=target_dtype)
-        qw, qs = weight_quant(wf, scheme, ctx.transform_cfg)
+        qw, qs = weight_quant(wf, scheme, op_cfg)
         if out_buf is None:
             # Keep only the full CPU output and one chunk's intermediates in memory.
             out_buf = torch.empty(M, qw.shape[1], dtype=qw.dtype)

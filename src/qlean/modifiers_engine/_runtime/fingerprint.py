@@ -14,7 +14,8 @@ FINGERPRINT_FILENAME = ".qlean_engine_fingerprint.json"
 
 
 def build_fingerprint(model_path: str, source_files, transform_cfg: dict,
-                      dequant_id, num_gpus: int) -> dict:
+                      dequant_id, num_gpus: int, *, checkpoint_maps=None,
+                      shard_owners=None) -> dict:
     source_meta = []
     extra = ["config.json", "model.safetensors.index.json"]
     for name in extra:
@@ -33,11 +34,14 @@ def build_fingerprint(model_path: str, source_files, transform_cfg: dict,
             index_hash = hashlib.sha256(f.read()).hexdigest()
 
     # GPU count does not affect same-name shard contents or resume compatibility.
+    # Scoped maps and shard ownership determine which same-named scales are resolved.
     payload = {
         "source": source_meta,
         "transform_cfg": _normalize_cfg(transform_cfg),
         "dequant_map": dequant_id,
         "index_hash": index_hash,
+        "checkpoint_maps": checkpoint_maps,
+        "shard_owners": shard_owners,
     }
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return {

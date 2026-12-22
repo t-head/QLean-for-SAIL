@@ -105,7 +105,9 @@ def retarget_engine_recipe_to_bf16(recipe_dict: dict) -> int:
 
     Returns the number of modifiers rewritten; 0 means nothing to retarget.
     """
-    from qlean.modifiers_engine._runtime.region_router import effective_src
+    from qlean.modifiers_engine._runtime.region_router import (
+        REGION_SEARCH_FIELDS, effective_src,
+    )
 
     rewritten = 0
     for stage_val in recipe_dict.values():
@@ -123,6 +125,9 @@ def retarget_engine_recipe_to_bf16(recipe_dict: dict) -> int:
                 # Streaming only bounds memory for row-wise quantization; moot without quant.
                 region.pop("chunked", None)
                 region.pop("chunk_rows", None)
+                # Per-region scale search only tunes quantized output; moot without quant.
+                for field in REGION_SEARCH_FIELDS:
+                    region.pop(field, None)
                 if "dst" not in region:
                     continue
                 # effective_src returns the raw recipe spelling, canonicalized later.
@@ -136,7 +141,12 @@ def retarget_engine_recipe_to_bf16(recipe_dict: dict) -> int:
                 else:
                     region["dst"] = "bf16"
             # scale_search only tunes acext_int4 scales; moot without quant.
-            modifier.pop("scale_search", None)
+            for field in (
+                "scale_search", "mse_divisor_min", "mse_divisor_max", "mse_divisor_step",
+                "fp8_mse_divisor_min", "fp8_mse_divisor_max",
+                "fp8_mse_divisor_step", "fp8_mse_refine_step",
+            ):
+                modifier.pop(field, None)
             modifier.update(
                 primary_scheme=None,
                 config_writer="none",

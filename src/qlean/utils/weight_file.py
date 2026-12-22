@@ -36,7 +36,7 @@ def get_checkpoint_files(model_stub: str | os.PathLike,
     The returned list is not filtered to weight files.
     """
     if os.path.exists(model_stub):
-        file_paths = walk_file_paths(model_stub, ignore=".cache", recursive=recursive)
+        file_paths = walk_file_paths(model_stub, ignore=".", recursive=recursive)
     else:
         file_paths = list_repo_files(model_stub)
 
@@ -56,7 +56,7 @@ def walk_file_paths(root_dir: str, ignore: str | None = None,
     for root, dirs, filenames in os.walk(root_dir, followlinks=False):
         dirs[:] = [name for name in dirs if not (ignore and name.startswith(ignore))]
         for filename in filenames:
-            rel_path = os.path.relpath(os.path.join(root, filename), root_dir)
-            if not (ignore and rel_path.startswith(ignore)):
-                all_files.append(rel_path)
+            if ignore and filename.startswith(ignore):
+                continue
+            all_files.append(os.path.relpath(os.path.join(root, filename), root_dir))
     return sorted(all_files)

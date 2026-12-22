@@ -21,6 +21,12 @@ def _copy_tensor(ctx, file_name, weight_name, weight):
     return [(weight_name, weight)]
 
 
+def _record_scope_stats(ctx, file_name, weight_name, weight):
+    label = "nested_shared" if file_name.startswith("draft/") else "root_shared"
+    ctx.append("bf16_unquantized", label)
+    return [(weight_name, weight)]
+
+
 def _copy_expected_keys(src_meta, cfg, *, weight_map=None):
     return list(src_meta)
 
@@ -287,7 +293,7 @@ def test_nested_scope_exact_ignores_do_not_scan_every_tensor(monkeypatch):
 
 
 def test_nested_checkpoint_metadata_follows_final_output(tmp_path):
-    from qlean.modifiers_engine._runtime.run_engine import sync_nested_checkpoint_metadata
+    from qlean.modifiers_engine._runtime.run_engine import finalize_checkpoint_configs
 
     source = tmp_path / "source"
     output = tmp_path / "output"
@@ -324,11 +330,10 @@ def test_nested_checkpoint_metadata_follows_final_output(tmp_path):
     }))
     plain_config = {"model_type": "unquantized"}
     (assets / "config.json").write_text(json.dumps(plain_config))
-    (output / "config.json").write_text(json.dumps({
-        "quantization_config": final_quant,
+    root_config = {
         "expert_dtype": "int4",
-        "text_config": {"quantization_config": final_quant, "expert_dtype": "int4"},
-    }))
+        "text_config": {"expert_dtype": "int4"},
+    }
     (output / "model.safetensors.index.json").write_text(json.dumps({
         "metadata": {"total_size": 999, "custom": "kept"},
         "weight_map": {"model.keep.weight": "model.safetensors"},
@@ -345,7 +350,25 @@ def test_nested_checkpoint_metadata_follows_final_output(tmp_path):
     (output / "assets").mkdir()
     (output / "assets" / "config.json").write_text(json.dumps(plain_config))
 
-    sync_nested_checkpoint_metadata(str(source), str(output))
+    def write_quant_config(config_file, stats):
+        config_path = Path(config_file)
+        config = json.loads(config_path.read_text())
+        config["quantization_config"] = final_quant
+        config_path.write_text(json.dumps(config))
+
+    finalize_checkpoint_configs(
+        str(source), str(output), root_config,
+        stats_by_scope={"": {}, "draft": {}},
+        weight_maps_by_scope={
+            "": {"model.keep.weight": "model.safetensors"},
+            "draft": {
+                "draft.weight": "model.safetensors",
+                "draft.weight_scale": "model.safetensors",
+            },
+        },
+        write_quant_config=write_quant_config,
+        update_root_text_quant_config=True,
+    )
 
     nested = json.loads((output / "draft" / "config.json").read_text())
     assert nested["architectures"] == ["DraftModel"]
@@ -385,8 +408,121 @@ def test_nested_checkpoint_metadata_follows_final_output(tmp_path):
     }
 
 
+def test_finalizer_uses_per_scope_stats_for_nested_configs(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import finalize_checkpoint_configs
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    (source / "config.json").write_text("{}")
+    (draft / "config.json").write_text("{}")
+    save_file({"shared.weight": torch.ones(1, 1)}, str(source / "root.safetensors"))
+    save_file({"shared.weight": torch.ones(1, 1)}, str(draft / "nested.safetensors"))
+    output = tmp_path / "output"
+    (output / "draft").mkdir(parents=True)
+    (output / "draft" / "config.json").write_text(json.dumps({
+        "architectures": ["DraftModel"],
+        "text_config": {
+            "hidden_size": 8,
+            "quantization_config": {"quant_method": "source"},
+        },
+    }))
+    root_config = {"text_config": {"hidden_size": 16}}
+    calls = []
+
+    def write_quant_config(config_file, stats):
+        calls.append((Path(config_file).relative_to(output).as_posix(), stats))
+        path = Path(config_file)
+        config = json.loads(path.read_text())
+        config["quantization_config"] = {
+            "quant_method": "compressed-tensors",
+            "ignore": list(stats.get("bf16_unquantized", [])),
+        }
+        path.write_text(json.dumps(config))
+
+    finalize_checkpoint_configs(
+        str(source), str(output), root_config,
+        stats_by_scope={
+            "": {"bf16_unquantized": ["shared"]},
+            "draft": {"bf16_unquantized": []},
+        },
+        weight_maps_by_scope={
+            "": {"shared.weight": "root.safetensors"},
+            "draft": {"shared.weight": "nested.safetensors"},
+        },
+        write_quant_config=write_quant_config,
+        update_root_text_quant_config=True,
+    )
+
+    assert calls == [
+        ("config.json", {"bf16_unquantized": ["shared"]}),
+        ("draft/config.json", {"bf16_unquantized": []}),
+    ]
+    root = json.loads((output / "config.json").read_text())
+    assert root["quantization_config"]["ignore"] == ["shared"]
+    assert root["text_config"]["quantization_config"] == root["quantization_config"]
+    nested = json.loads((output / "draft" / "config.json").read_text())
+    assert nested["quantization_config"]["ignore"] == []
+    assert nested["text_config"]["quantization_config"]["ignore"] == []
+
+
+def test_finalizer_restores_nested_text_quant_from_root_top_config(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import finalize_checkpoint_configs
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    (source / "config.json").write_text("{}")
+    (draft / "config.json").write_text("{}")
+    save_file({"shared.weight": torch.ones(1, 1)}, str(source / "root.safetensors"))
+    save_file({"draft.weight": torch.ones(1, 1)}, str(draft / "nested.safetensors"))
+    output = tmp_path / "output"
+    (output / "draft").mkdir(parents=True)
+    (output / "draft" / "config.json").write_text(json.dumps({
+        "text_config": {
+            "hidden_size": 8,
+            "quantization_config": {"quant_method": "source"},
+        },
+    }))
+    root_config = {
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "ignore": ["shared", "model.keep"],
+        },
+        "text_config": {"hidden_size": 16},
+    }
+
+    def write_quant_config(config_file, stats):
+        path = Path(config_file)
+        if path.parent == output:
+            config = json.loads(path.read_text())
+            config["quantization_config"] = dict(root_config["quantization_config"])
+            path.write_text(json.dumps(config))
+
+    finalize_checkpoint_configs(
+        str(source), str(output), root_config,
+        stats_by_scope={"": {}, "draft": {}},
+        weight_maps_by_scope={
+            "": {"shared.weight": "root.safetensors"},
+            "draft": {"draft.weight": "nested.safetensors"},
+        },
+        write_quant_config=write_quant_config,
+    )
+
+    nested = json.loads((output / "draft" / "config.json").read_text())
+    assert "quantization_config" not in nested
+    assert nested["text_config"]["quantization_config"] == {
+        "quant_method": "compressed-tensors",
+        "ignore": [],
+    }
+
+
 def test_nested_checkpoint_index_requires_output_shards(tmp_path):
-    from qlean.modifiers_engine._runtime.run_engine import sync_nested_checkpoint_metadata
+    from qlean.modifiers_engine._runtime.run_engine import finalize_checkpoint_configs
 
     source = tmp_path / "source"
     output = tmp_path / "output"
@@ -413,14 +549,22 @@ def test_nested_checkpoint_index_requires_output_shards(tmp_path):
         "weight_map": {"model.weight": "model.safetensors"},
     }))
 
+    root_config = json.loads((output / "config.json").read_text())
     with pytest.raises(ValueError, match="Nested checkpoint 'draft' has no output shards"):
-        sync_nested_checkpoint_metadata(str(source), str(output))
+        finalize_checkpoint_configs(
+            str(source), str(output), root_config,
+            stats_by_scope={"": {}, "draft": {}},
+            weight_maps_by_scope={
+                "": {"model.weight": "model.safetensors"}, "draft": {},
+            },
+            write_quant_config=lambda config_file, stats: None,
+        )
 
 
 def test_nested_config_writer_none_preserves_source_config(tmp_path):
     import torch
     from safetensors.torch import save_file
-    from qlean.modifiers_engine._runtime.run_engine import sync_nested_checkpoint_metadata
+    from qlean.modifiers_engine._runtime.run_engine import finalize_checkpoint_configs
 
     source = tmp_path / "source"
     draft = source / "draft"
@@ -443,12 +587,182 @@ def test_nested_config_writer_none_preserves_source_config(tmp_path):
         "weight_map": {"draft.weight": "model.safetensors"},
     }))
 
-    sync_nested_checkpoint_metadata(
-        str(source), str(output), preserve_source_config=True,
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("preserve_source_config must not rewrite quantization configs")
+
+    finalize_checkpoint_configs(
+        str(source), str(output), root_config,
+        stats_by_scope={"": {}, "draft": {}},
+        weight_maps_by_scope={
+            "": {}, "draft": {"draft.weight": "model.safetensors"},
+        },
+        write_quant_config=unexpected_write,
+        preserve_source_config=True,
     )
 
     assert json.loads((output / "draft" / "config.json").read_text()) == nested_config
     assert json.loads((output / "config.json").read_text()) == root_config
+
+
+def test_engine_records_stats_per_checkpoint_scope(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import run_engine
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output = tmp_path / "output"
+    save_file({"shared.weight": torch.ones(1, 1)}, str(source / "root.safetensors"))
+    save_file({"shared.weight": torch.full((1, 1), 2.0)}, str(draft / "nested.safetensors"))
+    (source / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"shared.weight": "root.safetensors"},
+    }))
+    (draft / "config.json").write_text("{}")
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"shared.weight": "nested.safetensors"},
+    }))
+    layout = discover_source_layout(str(source))
+
+    result = run_engine(
+        str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+        process_tensor=_record_scope_stats, expected_output_keys=_copy_expected_keys,
+        transform_cfg={}, num_gpus=1, resume=False, force_rerun=True,
+        checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+    )
+
+    assert isinstance(result, dict)
+    assert len(result["bf16_unquantized"]) == 2
+    assert set(result["bf16_unquantized"]) == {"root_shared", "nested_shared"}
+    assert result.stats_by_scope[""]["bf16_unquantized"] == ["root_shared"]
+    assert result.stats_by_scope["draft"]["bf16_unquantized"] == ["nested_shared"]
+    assert result.weight_maps_by_scope == {
+        "": {"shared.weight": "root.safetensors"},
+        "draft": {"shared.weight": "nested.safetensors"},
+    }
+
+    resumed = run_engine(
+        str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+        process_tensor=_record_scope_stats, expected_output_keys=_copy_expected_keys,
+        transform_cfg={}, num_gpus=1, resume=True, force_rerun=False,
+        checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+    )
+    assert resumed.get("resumed_shards") == 2
+    assert resumed.stats_by_scope == result.stats_by_scope
+    assert resumed.weight_maps_by_scope == result.weight_maps_by_scope
+
+
+@pytest.mark.parametrize("scaled_scope", ["draft", ""])
+def test_nested_same_name_weights_use_checkpoint_local_stats(
+    checkpoint_factory, build_conversion, recipe_factory, tmp_path, scaled_scope,
+):
+    import shutil
+    from types import SimpleNamespace
+
+    import torch
+    from safetensors.torch import save_file
+    from qlean.args import OtherArguments
+
+    case = checkpoint_factory(source_format="BF16")
+    source = case.path.parent / f"mixed-{scaled_scope or 'root'}-source"
+    shutil.copytree(case.path, source)
+    draft = source / "draft"
+    draft.mkdir()
+    (draft / "config.json").write_text(json.dumps({
+        "model_type": "qlean_test", "architectures": ["DraftModel"],
+    }))
+    fp8_weight = torch.ones((128, 128), dtype=torch.float32).to(torch.float8_e4m3fn)
+    fp8_scale = torch.ones((1, 1), dtype=torch.float32)
+    bf16_weight = torch.ones((3, 8), dtype=torch.bfloat16)
+    if scaled_scope == "draft":
+        save_file({
+            "model.proj.weight": fp8_weight,
+            "model.proj.weight_scale_inv": fp8_scale,
+        }, str(draft / "model.safetensors"))
+        nested_map = {
+            "model.proj.weight": "model.safetensors",
+            "model.proj.weight_scale_inv": "model.safetensors",
+        }
+    else:
+        save_file({"model.proj.weight": bf16_weight},
+                  str(draft / "model.safetensors"))
+        nested_map = {"model.proj.weight": "model.safetensors"}
+        first_shard = source / case.shard_names[0]
+        root_tensors = {
+            "model.proj.bias": case.tensors["model.proj.bias"],
+            "model.norm.weight": case.tensors["model.norm.weight"],
+            "model.proj.weight": fp8_weight,
+            "model.proj.weight_scale_inv": fp8_scale,
+        }
+        save_file(root_tensors, str(first_shard))
+        index_path = source / "model.safetensors.index.json"
+        index = json.loads(index_path.read_text())
+        index["weight_map"]["model.proj.weight_scale_inv"] = case.shard_names[0]
+        index_path.write_text(json.dumps(index))
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": nested_map,
+    }))
+    nested = SimpleNamespace(**vars(case))
+    nested.path = source
+    nested.output = case.path.parent / f"mixed-{scaled_scope or 'root'}-output"
+    recipe = recipe_factory(
+        regions=[
+            {
+                "name": "scaled", "match": "model.proj.weight",
+                "src": "fp8_block", "dst": "passthrough",
+                "when": "has_source_scale",
+            },
+            {"name": "kept", "match": ["lm_head.weight", "model.norm.weight"]},
+            {"name": "fallback", "match": "*"},
+        ],
+        num_gpus=1, resume=False, sglang_wa=False, verify="off",
+    )
+    conversion = build_conversion(nested, custom_recipe=recipe)
+    conversion.compressor.post_train(OtherArguments())
+
+    root = json.loads((nested.output / "config.json").read_text())
+    nested_config = json.loads(
+        (nested.output / "draft" / "config.json").read_text()
+    )
+    root_ignore = root["quantization_config"].get("ignore", [])
+    nested_ignore = nested_config["quantization_config"].get("ignore", [])
+    assert ("model.proj" in root_ignore) == (scaled_scope == "draft")
+    assert ("model.proj" in nested_ignore) == (scaled_scope == "")
+
+
+def test_engine_writes_root_index_for_all_nested_layout(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import run_engine
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    source = tmp_path / "source"
+    draft = source / "draft"
+    draft.mkdir(parents=True)
+    output = tmp_path / "output"
+    save_file({"draft.weight": torch.ones(1, 1)}, str(draft / "nested.safetensors"))
+    (draft / "config.json").write_text("{}")
+    (draft / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"draft.weight": "nested.safetensors"},
+    }))
+    layout = discover_source_layout(str(source))
+    assert layout.checkpoint_maps == {
+        "": {}, "draft": {"draft.weight": "nested.safetensors"},
+    }
+
+    result = run_engine(
+        str(source), str(output), layout.source_files, layout.checkpoint_maps[""],
+        process_tensor=_copy_tensor, expected_output_keys=_copy_expected_keys,
+        transform_cfg={}, num_gpus=1, resume=False, force_rerun=True,
+        checkpoint_maps=layout.checkpoint_maps, shard_owners=layout.shard_owners,
+    )
+
+    root_index = json.loads((output / "model.safetensors.index.json").read_text())
+    assert root_index["weight_map"] == {}
+    assert result.weight_maps_by_scope == {
+        "": {}, "draft": {"draft.weight": "nested.safetensors"},
+    }
 
 
 def test_engine_keeps_root_and_nested_tensor_namespaces_separate(tmp_path):

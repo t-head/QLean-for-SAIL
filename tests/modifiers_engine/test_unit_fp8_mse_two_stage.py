@@ -111,17 +111,17 @@ def test_cfg_routes_refine_step_and_default_stays_coarse(tensor_factory):
     from qlean.modifiers.utils import fp8_channel_weight_quant_mse, weight_quant
 
     weight = tensor_factory((4, 32), seed=11)
-    base = dict(scale_search="mse", fp8_mse_divisor_min=224.0,
-                fp8_mse_divisor_max=448.0, fp8_mse_divisor_step=8.0)
+    base = dict(scale_search="mse", mse_divisor_min=224.0,
+                mse_divisor_max=448.0, mse_divisor_step=8.0)
     coarse = weight_quant(weight, "FP8_DYNAMIC", base)
-    refined = weight_quant(weight, "FP8_DYNAMIC", {**base, "fp8_mse_refine_step": 0.25})
+    refined = weight_quant(weight, "FP8_DYNAMIC", {**base, "mse_refine_step": 0.25})
     direct_coarse = fp8_channel_weight_quant_mse(weight, 224.0, 448.0, 8.0)
     direct_refined = fp8_channel_weight_quant_mse(weight, 224.0, 448.0, 8.0, refine_step=0.25)
     for produced, expected in ((coarse, direct_coarse), (refined, direct_refined)):
         torch.testing.assert_close(produced[0].float(), expected[0].float(), rtol=0, atol=0)
         torch.testing.assert_close(produced[1], expected[1], rtol=0, atol=0)
     # 0 disables refinement, matching an absent field byte-for-byte.
-    disabled = weight_quant(weight, "FP8_DYNAMIC", {**base, "fp8_mse_refine_step": 0.0})
+    disabled = weight_quant(weight, "FP8_DYNAMIC", {**base, "mse_refine_step": 0.0})
     torch.testing.assert_close(disabled[1], coarse[1], rtol=0, atol=0)
 
 
@@ -130,9 +130,9 @@ def test_invalid_refine_step_fails(scheme, shape):
     import torch
     from qlean.modifiers.utils import weight_quant
 
-    cfg = dict(scale_search="mse", fp8_mse_divisor_min=224.0,
-               fp8_mse_divisor_max=448.0, fp8_mse_divisor_step=8.0,
-               fp8_mse_refine_step=-0.25)
+    cfg = dict(scale_search="mse", mse_divisor_min=224.0,
+               mse_divisor_max=448.0, mse_divisor_step=8.0,
+               mse_refine_step=-0.25)
     with pytest.raises(ValueError, match="refine_step must be > 0"):
         weight_quant(torch.randn(*shape), scheme, cfg)
 
@@ -141,9 +141,11 @@ def test_modifier_rejects_negative_refine_step():
     from qlean.modifiers_engine.generalQuantEngine.base import GeneralQuantEngineModifier
 
     modifier = GeneralQuantEngineModifier(
-        scale_search="mse", fp8_mse_refine_step=-1.0,
-        regions=[{"name": "experts", "match": "*weight", "src": "NVFP4", "dst": "FP8_DYNAMIC"},
+        regions=[{"name": "experts", "match": "*weight", "src": "NVFP4",
+                  "dst": "FP8_DYNAMIC", "scale_search": "mse",
+                  "mse_divisor_min": 224.0, "mse_divisor_max": 448.0,
+                  "mse_divisor_step": 8.0, "mse_refine_step": -1.0},
                  {"name": "fallback", "match": "*"}],
     )
-    with pytest.raises(ValueError, match="fp8_mse_refine_step must be >= 0"):
+    with pytest.raises(ValueError, match="mse_refine_step must be >= 0"):
         modifier.on_initialize(None)

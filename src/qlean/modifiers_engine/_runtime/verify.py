@@ -207,7 +207,8 @@ def _bound_check_nvfp4_chunked(w_ref, packed, local_scale, global_scale,
     }
 
 
-def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir) -> None:
+def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir,
+              search=None) -> None:
     # Emit one row per verifiable op, including skips and errors, for resume accounting.
     kind = op[0]
 
@@ -392,15 +393,17 @@ def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir) -> None:
             status = f"skipped_{w_ref.dim()}d"
         else:
             qw, qs = _produced_pair(op, produced)
-            if quant_mode == "fp8" and ctx.transform_cfg.get("scale_search") == "mse":
-                # Only the configured MSE path may legitimately produce non-absmax scales.
-                # A damaged scale on the default absmax path must still reach the bound check.
+            cfg = search if search is not None else ctx.transform_cfg
+            if quant_mode == "fp8" and cfg.get("scale_search") == "mse":
                 eps = torch.finfo(torch.float32).eps
                 row_absmax = w_ref.abs().max(dim=1, keepdim=True)[0].float()
                 expected_scale = torch.clamp(row_absmax / 448.0, min=eps)
-                if torch.equal(qs.float(), expected_scale):
-                    result = _bound_check_chunked(w_ref, qw, qs, quant_mode, dequant_fn)
-                else:
+                qs_float = qs.float()
+                qw_float = qw.float()
+                produced_finite = bool(
+                    torch.isfinite(qs_float).all() and torch.isfinite(qw_float).all()
+                )
+                if produced_finite and not torch.equal(qs_float, expected_scale):
                     _log_once(
                         ("fp8_path", file_name, "non_absmax"),
                         f"[verify] FP8_DYNAMIC non-absmax (mse) skipped; shard={file_name}, "
@@ -408,6 +411,8 @@ def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir) -> None:
                         logging.WARNING,
                     )
                     status = "skipped_fp8_nonabsmax"
+                else:
+                    result = _bound_check_chunked(w_ref, qw, qs, quant_mode, dequant_fn)
             else:
                 result = _bound_check_chunked(w_ref, qw, qs, quant_mode, dequant_fn)
     except Exception as exc:

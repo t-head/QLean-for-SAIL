@@ -146,3 +146,36 @@ def test_cleanup_never_follows_output_symlinks(tmp_path):
     assert not stale.exists()
     assert (output / "linked-source").is_symlink()
     assert not (output / "qlean_verify").exists()
+
+
+def test_source_discovery_and_asset_copy_skip_hidden_entries(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from qlean.modifiers_engine._runtime.run_engine import copy_model_assets
+    from qlean.modifiers_engine._runtime.source_inspect import discover_source_layout
+
+    source = tmp_path / "source"
+    (source / ".cache").mkdir(parents=True)
+    (source / "draft").mkdir()
+    save_file({"root.weight": torch.ones(1, 1)}, str(source / "model.safetensors"))
+    save_file({"draft.weight": torch.ones(1, 1)}, str(source / "draft" / "model-draft.safetensors"))
+    save_file({"cached.weight": torch.ones(1, 1)}, str(source / ".cache" / "cached.safetensors"))
+    save_file({"apple.weight": torch.ones(1, 1)}, str(source / "._model.safetensors"))
+    (source / "config.json").write_text("{}")
+    (source / "draft" / "config.json").write_text("{}")
+    (source / "tokenizer.json").write_text("{}")
+    (source / ".cache" / "ignored.txt").write_text("cache")
+    (source / ".hidden.txt").write_text("hidden")
+
+    layout = discover_source_layout(str(source))
+    assert [name for name, _ in layout.source_files] == [
+        "draft/model-draft.safetensors", "model.safetensors",
+    ]
+
+    output = tmp_path / "output"
+    copy_model_assets(str(source), str(output))
+    copied = sorted(
+        path.relative_to(output).as_posix()
+        for path in output.rglob("*") if path.is_file()
+    )
+    assert copied == ["draft/config.json", "tokenizer.json"]

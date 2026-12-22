@@ -76,6 +76,33 @@ def test_fingerprint_ignores_gpu_count(fingerprint_case):
     assert actual == {**expected, "num_gpus": 8}
 
 
+def test_fingerprint_detects_scoped_map_and_owner_changes(fingerprint_case):
+    case = fingerprint_case
+    base = case.fp.build_fingerprint(
+        str(case.source), case.files, case.cfg, None, 1,
+        checkpoint_maps={"": case.weight_map}, shard_owners={"a.safetensors": ""},
+    )
+    assert base["algorithm"] == "sha256:shard-engine-v1"
+    changed_map = case.fp.build_fingerprint(
+        str(case.source), case.files, case.cfg, None, 1,
+        checkpoint_maps={"": case.weight_map, "nested": {}},
+        shard_owners={"a.safetensors": ""},
+    )
+    changed_owner = case.fp.build_fingerprint(
+        str(case.source), case.files, case.cfg, None, 1,
+        checkpoint_maps={"": case.weight_map},
+        shard_owners={"a.safetensors": "nested"},
+    )
+    reordered = case.fp.build_fingerprint(
+        str(case.source), case.files, case.cfg, None, 1,
+        checkpoint_maps={"": case.weight_map},
+        shard_owners={"a.safetensors": ""},
+    )
+    assert reordered == base
+    assert changed_map["hash"] != base["hash"]
+    assert changed_owner["hash"] != base["hash"]
+
+
 def test_fingerprint_detects_same_size_index_edit(fingerprint_case):
     case = fingerprint_case
     path = case.source / "model.safetensors.index.json"
@@ -88,6 +115,45 @@ def test_fingerprint_detects_same_size_index_edit(fingerprint_case):
     assert path.read_bytes() != before
     assert path.stat().st_size == len(before)
     assert _build(case)["hash"] != expected["hash"]
+
+
+GRID = {"scale_search": "mse", "mse_divisor_min": 224.0,
+        "mse_divisor_max": 448.0, "mse_divisor_step": 8.0}
+
+
+def _fp8_region_cfg(**search):
+    from qlean.modifiers_engine._runtime.region_router import normalize_regions
+
+    region = {"name": "fp8", "match": "*.weight", "src": "NVFP4",
+              "dst": "FP8_DYNAMIC", **search}
+    return {"_regions": normalize_regions([region, {"name": "fallback", "match": "*"}])}
+
+
+def test_region_search_fields_participate_in_fingerprint(fingerprint_case):
+    case = fingerprint_case
+    hashes = {
+        _build(case, cfg=cfg)["hash"]
+        for cfg in (
+            _fp8_region_cfg(),
+            _fp8_region_cfg(**GRID),
+            _fp8_region_cfg(**{**GRID, "mse_divisor_step": 16.0}),
+            _fp8_region_cfg(**GRID, mse_refine_step=0.25),
+        )
+    }
+    assert len(hashes) == 4
+
+
+def test_region_search_fingerprint_canonicalizes_case_and_numeric_types(fingerprint_case):
+    from qlean.modifiers_engine._runtime.region_router import normalize_regions
+
+    case = fingerprint_case
+    canonical = _build(case, cfg=_fp8_region_cfg(**GRID))
+    raw = {"_regions": normalize_regions([
+        {"name": "fp8", "match": "*.weight", "src": "NVFP4", "dst": "FP8_DYNAMIC",
+         "scale_search": "MSE", "mse_divisor_min": 224, "mse_divisor_max": 448,
+         "mse_divisor_step": 8},
+        {"name": "fallback", "match": "*"}])}
+    assert _build(case, cfg=raw) == canonical
 
 
 @pytest.mark.parametrize("field", ["layout", "_regions"], ids=["numeric-order", "region-order"])

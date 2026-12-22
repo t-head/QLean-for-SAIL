@@ -95,14 +95,14 @@ def discover_source_layout(model_path: str) -> SourceLayout:
         root_path = Path(root)
         dirs[:] = sorted(
             name for name in dirs
-            if not name.startswith(".cache") and not (root_path / name).is_symlink()
+            if not name.startswith(".") and not (root_path / name).is_symlink()
         )
         relative_dir = root_path.relative_to(source)
         scope = "" if relative_dir == Path(".") else relative_dir.as_posix()
         if "config.json" in filenames:
             checkpoint_dirs.add(scope)
         for filename in filenames:
-            if filename.endswith(".safetensors"):
+            if not filename.startswith(".") and filename.endswith(".safetensors"):
                 file_name = (relative_dir / filename).as_posix()
                 source_files.append((file_name, str(root_path / filename)))
     source_files.sort()

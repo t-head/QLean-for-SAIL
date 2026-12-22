@@ -71,6 +71,15 @@ logger = logging.getLogger(__name__)
 STATS_METADATA_KEY = "qlean_shard_stats"
 
 
+class EngineRunResult(dict):
+    """Flat merged stats (dict-compatible) plus per-checkpoint metadata."""
+
+    def __init__(self, stats, *, stats_by_scope, weight_maps_by_scope):
+        super().__init__(stats)
+        self.stats_by_scope = stats_by_scope
+        self.weight_maps_by_scope = weight_maps_by_scope
+
+
 def _dequant_id(dequant_map: Optional[dict]) -> Optional[str]:
     def _id(x):
         if x is None:
@@ -250,7 +259,9 @@ class ShardEngine:
         n_gpus = spec.num_gpus if spec.num_gpus > 0 else max(1, visible)
         n_gpus = max(1, min(n_gpus, max(1, visible)))
         fp = build_fingerprint(spec.model_path, spec.source_files, spec.transform_cfg,
-                               _dequant_id(spec.dequant_map), n_gpus)
+                               _dequant_id(spec.dequant_map), n_gpus,
+                               checkpoint_maps=spec.checkpoint_maps,
+                               shard_owners=spec.shard_owners)
         prev = load_fingerprint(spec.save_path)
 
         resume_mode = (spec.resume and prev is not None
@@ -307,13 +318,17 @@ class ShardEngine:
 
         results = _dispatch(spec, groups, n_gpus)
 
-        checkpoint_weight_maps: dict = {}
+        # The root index is always written, even when every shard belongs to a nested scope.
+        checkpoint_weight_maps: dict = {"": {}}
         stats: dict = {}
+        stats_by_scope: dict = {"": {}}
         for res in results:
             result_maps = res.get("checkpoint_weight_maps", {"": res["weight_map"]})
             for scope, fragment in result_maps.items():
                 checkpoint_weight_maps.setdefault(scope, {}).update(fragment)
             merge_stats(stats, res["stats"])
+            for scope, part in res.get("checkpoint_stats", {}).items():
+                merge_stats(stats_by_scope.setdefault(scope, {}), part)
 
         for scope, weight_map in sorted(checkpoint_weight_maps.items()):
             relative_index = _scope_local_name(
@@ -338,7 +353,11 @@ class ShardEngine:
         spec.finalize(spec.save_path, stats, spec.transform_cfg)
 
         logger.info(f"Completed: {_stats_summary(stats)}")
-        return stats
+        return EngineRunResult(
+            stats,
+            stats_by_scope=stats_by_scope,
+            weight_maps_by_scope=checkpoint_weight_maps,
+        )
 
 
 def merge_stats(total: dict, part: dict) -> None:
@@ -509,6 +528,7 @@ def _process_shards(rank: int, device_index: int, files: list,
     ctx = ShardContext(device, spec.model_path, spec.weight_map, spec.transform_cfg)
     out_weight_map: dict = {}
     checkpoint_weight_maps: dict = {}
+    checkpoint_stats: dict = {}
     totals: dict = {}
 
     write_thread: Optional[Thread] = None
@@ -548,6 +568,7 @@ def _process_shards(rank: int, device_index: int, files: list,
                     if scope == "":
                         out_weight_map.update(fragment)
                     merge_stats(totals, shard_stats)
+                    merge_stats(checkpoint_stats.setdefault(scope, {}), shard_stats)
                     totals["resumed_shards"] = totals.get("resumed_shards", 0) + 1
                     totals.setdefault("resumed_files", []).append(file_name)
                     if shared_counter is not None:
@@ -587,6 +608,7 @@ def _process_shards(rank: int, device_index: int, files: list,
 
             shard_stats = ctx.take_stats()
             merge_stats(totals, shard_stats)
+            merge_stats(checkpoint_stats.setdefault(scope, {}), shard_stats)
 
             # Write final paths directly to avoid NFS rename deadlocks; resume checks truncation.
             _join_write()
@@ -627,6 +649,7 @@ def _process_shards(rank: int, device_index: int, files: list,
     return {
         "weight_map": out_weight_map,
         "checkpoint_weight_maps": checkpoint_weight_maps,
+        "checkpoint_stats": checkpoint_stats,
         "stats": totals,
     }
 

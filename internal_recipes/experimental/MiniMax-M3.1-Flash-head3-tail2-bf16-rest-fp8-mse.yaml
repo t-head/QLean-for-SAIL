@@ -14,11 +14,6 @@ quant_stage:
       nvfp4_group_size: 16
       verify: bound
 
-      scale_search: mse
-      fp8_mse_divisor_min: 240.0
-      fp8_mse_divisor_max: 448.0
-      fp8_mse_divisor_step: 8.0
-
       regions:
         - name: ignore
           match:
@@ -69,21 +64,37 @@ quant_stage:
             - "*.block_sparse_moe.experts.*.w3.weight_packed"
           src: NVFP4
           dst: FP8_DYNAMIC
+          scale_search: mse
+          mse_divisor_min: 240.0
+          mse_divisor_max: 448.0
+          mse_divisor_step: 8.0
 
         - name: shared_experts
           match: "*block_sparse_moe.shared_experts.*.weight"
           src: MXFP8
           dst: FP8_DYNAMIC
+          scale_search: mse
+          mse_divisor_min: 240.0
+          mse_divisor_max: 448.0
+          mse_divisor_step: 16.0
 
         - name: attn
           match: "*.self_attn.*.weight"
           src: MXFP8
           dst: FP8_DYNAMIC
+          scale_search: mse
+          mse_divisor_min: 240.0
+          mse_divisor_max: 448.0
+          mse_divisor_step: 16.0
 
         - name: dense_mlp
           match: "*.mlp.*.weight"
           src: MXFP8
           dst: FP8_DYNAMIC
+          scale_search: mse
+          mse_divisor_min: 240.0
+          mse_divisor_max: 448.0
+          mse_divisor_step: 16.0
 
         - name: fallback
           match: "*"

@@ -24,16 +24,11 @@ quant_stage:
       int4_group_size: 32               # Optional; INT4 source group size; positive integer.
       nvfp4_group_size: 16              # Optional; NVFP4 source group size.
 
-      # Scale search (dst: acext_int4 / FP8_DYNAMIC / FP8_BLOCK)
-      scale_search: absmax              # Optional; absmax (row/block absmax/qmax) | mse (mse-direct).
+      # Scale search (modifier-level fields apply to dst: acext_int4 only)
+      scale_search: absmax              # Optional; absmax (row absmax/7) | mse (per-row MSE search).
       mse_divisor_min: 4.0              # Optional; INT4 MSE grid lower bound; > 0.
       mse_divisor_max: 24.0             # Optional; inclusive upper bound; > min.
       mse_divisor_step: 0.25            # Optional; MSE grid step; > 0.
-      fp8_mse_divisor_min: 240.0        # Optional; FP8 MSE grid lower bound; > 0.
-      fp8_mse_divisor_max: 448.0        # Optional; inclusive upper bound; >= min (448 = E4M3 max).
-      fp8_mse_divisor_step: 16.0        # Optional; default grid covers all MXFP8 optimal divisors.
-      fp8_mse_refine_step: 0.0          # Optional; > 0 refines each coarse optimum at this resolution.
-                                        # Use 0.25 for NVFP4 sources; MXFP8 sources do not benefit.
 
       # Regions: first match wins; every pattern must match source tensors.
       # src: bf16 | fp8_block | nvfp4 | int4 | mxfp4 | mxfp8 (case-insensitive).
@@ -58,6 +53,11 @@ quant_stage:
           match: "*_proj.weight"
           src: bf16                     # Optional; source format.
           dst: W8A8                     # Optional (default: null/copy); target format.
+          # scale_search: absmax        # Optional; FP8_DYNAMIC/FP8_BLOCK only; mse requires the grid below.
+          # mse_divisor_min: 240.0      # Required when scale_search: mse.
+          # mse_divisor_max: 448.0      # Required when scale_search: mse.
+          # mse_divisor_step: 16.0      # Required when scale_search: mse.
+          # mse_refine_step: 0.0        # Optional; >= 0; 0 or omitted disables refinement.
           chunked: false                # Optional; 2D mxfp8 -> W8A8/FP8_DYNAMIC; no unpack/split.
           # chunk_rows: 1048576         # Optional; positive integer; only with chunked: true.
 

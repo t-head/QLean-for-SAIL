@@ -119,7 +119,7 @@ def test_mse_wide_grid_dtype_experts_and_absmax_bound(dtype_name, batched, grid)
 
 @pytest.mark.parametrize("cfg, message", [
     ({"scale_search": "unknown"}, "Unknown scale_search"),
-    ({"scale_search": "mse"}, "requires transform_cfg fields"),
+    ({"scale_search": "mse"}, "requires mse_divisor_min"),
     ({"scale_search": "mse", "mse_divisor_min": 0, "mse_divisor_max": 8,
       "mse_divisor_step": 1}, "Invalid MSE int4 divisor grid"),
     ({"scale_search": "mse", "mse_divisor_min": 8, "mse_divisor_max": 4,
