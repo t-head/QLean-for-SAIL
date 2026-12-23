@@ -1118,6 +1118,7 @@ def _process_one_shard(ctx: ShardContext, spec: ShardRunSpec,
         ctx.weight_map = _scope_map(spec, key_scope)
         ctx.transform_cfg = scope_cfg
         ctx.weight_map_root = os.path.join(spec.model_path, key_scope)
+        ctx.begin_shard(_scope_local_name(file_name, key_scope), f)
 
     with safe_open(resolved_path, framework="pt", device="cpu") as f:
         local_name = getattr(ctx, "_pending_local_name", None) or file_name
