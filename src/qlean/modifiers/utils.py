@@ -361,7 +361,9 @@ def int8_block_weight_quant(weight: torch.Tensor) -> tuple[torch.Tensor, torch.T
 
 def _fp8_channel_weight_quant_for_cfg(tensor: torch.Tensor, cfg: dict | None):
     """Route FP8 channelwise quantization by scale_search: absmax (default) | mse (per-region cfg)."""
-    if cfg is None or cfg.get("scale_search", "absmax") != "mse":
+    search = cfg.get("scale_search", "absmax") if cfg is not None else "absmax"
+    assert search in ("absmax", "mse"), f"Unsupported scale_search: {search!r}"
+    if search != "mse":
         return fp8_channel_weight_quant(tensor)
     try:
         divisor_min = cfg["mse_divisor_min"]
@@ -379,7 +381,9 @@ def _fp8_channel_weight_quant_for_cfg(tensor: torch.Tensor, cfg: dict | None):
 
 def _fp8_block_weight_quant_for_cfg(tensor: torch.Tensor, cfg: dict | None):
     """Route FP8 blockwise quantization by scale_search: absmax (default) | mse (per-region cfg)."""
-    if cfg is None or cfg.get("scale_search", "absmax") != "mse":
+    search = cfg.get("scale_search", "absmax") if cfg is not None else "absmax"
+    assert search in ("absmax", "mse"), f"Unsupported scale_search: {search!r}"
+    if search != "mse":
         return fp8_block_weight_quant(tensor)
     try:
         divisor_min = cfg["mse_divisor_min"]
