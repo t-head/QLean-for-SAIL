@@ -11,7 +11,7 @@ from functools import partial
 from typing import Any, Dict, List, Optional, Union
 
 import torch
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from qlean.utils.ct_compat import match_name
 
@@ -33,6 +33,7 @@ from qlean.modifiers_engine._runtime.region_router import (
     derive_dequant_map,
     derive_filter_source_key,
     derive_stream_map,
+    region_search_cfg,
     report_region_hits,
 )
 from qlean.modifiers_engine._runtime.run_engine import copy_model_assets
@@ -40,6 +41,12 @@ from qlean.modifiers_engine._runtime.source_inspect import inspect_source_region
 from qlean.modifiers_engine._runtime.verify import verify_op, write_verify_summary
 
 logger = logging.getLogger(__name__)
+
+# Unreleased top-level FP8 MSE fields; reject explicitly because pydantic ignores extras.
+_RETIRED_FP8_MSE_FIELDS = frozenset({
+    "fp8_mse_divisor_min", "fp8_mse_divisor_max",
+    "fp8_mse_divisor_step", "fp8_mse_refine_step",
+})
 
 
 @ModifierFactory.register("GeneralQuantEngineModifier")
@@ -75,11 +82,26 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
     )
     scale_search: str = Field(
         default="absmax",
-        description="acext_int4 scale: absmax (per-row absmax/7) | mse (per-row MSE search)",
+        description="acext_int4 scale: absmax (per-row absmax/7) | mse (per-row MSE search); "
+                    "FP8 MSE is configured per region with region scale_search/mse_divisor_*",
     )
     mse_divisor_min: float = 4.0
     mse_divisor_max: float = 24.0
     mse_divisor_step: float = 0.25
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_retired_fp8_mse_fields(cls, data):
+        if isinstance(data, dict):
+            retired = sorted(set(data) & _RETIRED_FP8_MSE_FIELDS)
+            if retired:
+                raise ValueError(
+                    f"Retired modifier fields {retired}: configure FP8 MSE per region "
+                    "(dst: FP8_DYNAMIC or FP8_BLOCK) with scale_search: mse, "
+                    "mse_divisor_min/max/step, optional mse_refine_step; "
+                    "modifier-level scale_search/mse_divisor_* tune acext_int4 only"
+                )
+        return data
 
     def on_initialize(self, state, *args, **kwargs):
         self.regions = normalize_regions(self.regions)
@@ -115,7 +137,9 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
                 )
             if not any(r.get("dst") == "acext_int4" for r in self.regions):
                 raise ValueError(
-                    "scale_search=mse requires at least one region with dst=acext_int4"
+                    "scale_search=mse requires at least one region with dst=acext_int4; "
+                    "FP8 MSE is configured per region (scale_search: mse + mse_divisor_* "
+                    "on dst=FP8_DYNAMIC/FP8_BLOCK regions)"
                 )
         if self.config_writer not in ("compressed_tensors",
                                       "mixed_precision_w4", "none"):
@@ -216,6 +240,19 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             )
         elif any(r.get("dst") == "acext_int4" for r in self.regions):
             logger.info("[int4] scale_search=absmax (per-row absmax / 7)")
+        for region in self.regions:
+            search = region_search_cfg(region)
+            if search is None or search.get("scale_search") != "mse":
+                continue
+            logger.info(
+                "[fp8] region=%s scale_search=mse divisor grid [%s, %s] / %s, "
+                "refine_step=%s",
+                region["name"],
+                search["mse_divisor_min"],
+                search["mse_divisor_max"],
+                search["mse_divisor_step"],
+                search.get("mse_refine_step", "off"),
+            )
 
         # Dead-pattern checks also apply to unquantized sources.
         inspect_source_regions(state.model.path, weight_map, self.regions)

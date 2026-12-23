@@ -7,8 +7,8 @@
 derive an error upper bound, then flag out-of-bound elements.
 
 Shared by the offline CLI (verify_offline.py)(to be merged) and the online verify.py.
-INT4 is checked on the absmax path only (quant_mode='int4'); callers must
-recognize and skip the mse path. The bound= channel is reserved.
+INT4 and FP8 are checked on the absmax path only (quant_mode='int4' / 'fp8');
+callers must recognize and skip the mse path. The bound= channel is reserved.
 
 Dependencies: math / typing / torch only, no CLI deps or CUDA side effects.
 """

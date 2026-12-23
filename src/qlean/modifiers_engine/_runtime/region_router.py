@@ -6,6 +6,7 @@
 import fnmatch
 import functools
 import logging
+import math
 from copy import deepcopy
 from typing import Callable, Optional, Sequence, Union
 
@@ -36,9 +37,18 @@ DST_KINDS = ("bf16", "W8A8", "MXFP4", "NVFP4", "FP8_DYNAMIC",
 PASSTHROUGH_SRCS = ("bf16", "fp8_block", "mxfp4", "mxfp8")
 WHEN_KINDS = ("always", "has_source_scale", "no_source_scale")
 EXPERT_MODES = ("none", "unpack")
+FP8_SEARCH_DSTS = frozenset({"FP8_DYNAMIC", "FP8_BLOCK"})
+REGION_SEARCH_FIELDS = frozenset({
+    "scale_search", "mse_divisor_min", "mse_divisor_max",
+    "mse_divisor_step", "mse_refine_step",
+})
+REGION_SEARCH_NUMERIC_FIELDS = (
+    "mse_divisor_min", "mse_divisor_max", "mse_divisor_step", "mse_refine_step",
+)
+SCALE_SEARCH_KINDS = ("absmax", "mse")
 REGION_FIELDS = frozenset({"name", "match", "when", "dst", "expert_mode",
                            "split_gate_up", "transpose", "src",
-                           "chunked", "chunk_rows"})
+                           "chunked", "chunk_rows", *REGION_SEARCH_FIELDS})
 # Fused MoE weights that lack a ".weight" suffix.
 _FUSED_EXPERT_PARAMS = frozenset({"gate_up_proj", "down_proj"})
 
@@ -96,6 +106,35 @@ def normalize_regions(regions: list) -> list:
                     f"(case-insensitive)"
                 )
             copied[field] = canonical[value.lower()]
+        if "scale_search" in region:
+            search = region["scale_search"]
+            canonical = {kind.lower(): kind for kind in SCALE_SEARCH_KINDS}
+            if not isinstance(search, str) or search.lower() not in canonical:
+                raise ValueError(
+                    f"regions[{i}] (region {region.get('name')!r}): "
+                    f"invalid scale_search {search!r}; allowed: {SCALE_SEARCH_KINDS} "
+                    f"(case-insensitive)"
+                )
+            copied["scale_search"] = canonical[search.lower()]
+        for field in REGION_SEARCH_NUMERIC_FIELDS:
+            if field not in region:
+                continue
+            value = region[field]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(
+                    f"regions[{i}] (region {region.get('name')!r}): "
+                    f"invalid {field} {value!r}; expected a finite number"
+                )
+            try:
+                finite = math.isfinite(value)
+            except OverflowError:
+                finite = False
+            if not finite:
+                raise ValueError(
+                    f"regions[{i}] (region {region.get('name')!r}): "
+                    f"invalid {field} {value!r}; expected a finite number"
+                )
+            copied[field] = float(value)
         normalized.append(copied)
     return normalized
 
@@ -106,6 +145,45 @@ def _validate_match_pattern(pattern: str) -> None:
     if pattern.startswith("re:"):
         raise ValueError(
             f"match pattern {pattern!r}: regex 're:' syntax is not supported; use glob patterns"
+        )
+
+
+def _validate_region_search(region: dict, name: str) -> None:
+    search = region.get("scale_search", "absmax")
+    if search not in SCALE_SEARCH_KINDS:
+        raise ValueError(
+            f"region {name!r}: invalid scale_search {search!r}; "
+            f"allowed: {SCALE_SEARCH_KINDS}"
+        )
+    mse_fields = sorted(
+        field for field in REGION_SEARCH_FIELDS
+        if field != "scale_search" and field in region
+    )
+    if search == "absmax":
+        if mse_fields:
+            raise ValueError(
+                f"region {name!r}: {mse_fields} require scale_search: mse"
+            )
+        return
+    grid_fields = ("mse_divisor_min", "mse_divisor_max", "mse_divisor_step")
+    missing = [field for field in grid_fields if field not in region]
+    if missing:
+        raise ValueError(
+            f"region {name!r}: scale_search: mse requires explicit "
+            f"mse_divisor_min, mse_divisor_max, mse_divisor_step"
+        )
+    divisor_min, divisor_max, divisor_step = (region[f] for f in grid_fields)
+    if divisor_min <= 0 or divisor_max < divisor_min or divisor_step <= 0:
+        raise ValueError(
+            f"region {name!r}: Invalid MSE divisor grid: requires min > 0, "
+            f"max >= min, step > 0, got min={divisor_min}, "
+            f"max={divisor_max}, step={divisor_step}"
+        )
+    refine = region.get("mse_refine_step")
+    if refine is not None and refine < 0:
+        raise ValueError(
+            f"region {name!r}: mse_refine_step must be >= 0 (0 disables the "
+            f"two-stage refinement); got {refine}"
         )
 
 
@@ -161,6 +239,17 @@ def validate_regions(regions: list) -> None:
             raise ValueError(
                 f"region {name!r}: invalid src {src!r}; allowed: {SRC_KINDS}"
             )
+
+        present = sorted(REGION_SEARCH_FIELDS & set(region))
+        if present and dst not in FP8_SEARCH_DSTS:
+            raise ValueError(
+                f"region {name!r}: scale search fields {present} require "
+                f"dst=FP8_DYNAMIC or dst=FP8_BLOCK, got dst={dst!r}; "
+                f"acext_int4 MSE is configured with modifier-level "
+                f"scale_search/mse_divisor_*"
+            )
+        if dst in FP8_SEARCH_DSTS:
+            _validate_region_search(region, name)
 
         eff_src = effective_src(region)
         if dst is None and eff_src != "bf16":
@@ -459,6 +548,25 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
     return [("quant", out_base, dst, _scale_spec(out_base, cfg))]
 
 
+def region_search_cfg(region: dict) -> Optional[dict]:
+    """Effective per-op quant cfg for a region; None falls back to transform_cfg."""
+    if region.get("dst") not in FP8_SEARCH_DSTS:
+        return None
+    if region.get("scale_search", "absmax") != "mse":
+        # Explicit absmax also isolates FP8 regions from legacy int4 MSE transform_cfg.
+        return {"scale_search": "absmax"}
+    cfg = {
+        "scale_search": "mse",
+        "mse_divisor_min": region["mse_divisor_min"],
+        "mse_divisor_max": region["mse_divisor_max"],
+        "mse_divisor_step": region["mse_divisor_step"],
+    }
+    refine = region.get("mse_refine_step")
+    if refine is not None and refine > 0:
+        cfg["mse_refine_step"] = refine
+    return cfg
+
+
 def spec_plan_fn(name: str, shape: list, cfg: dict, weight_map=None,
                  decoded_shape: bool = False) -> Plan:
     if "." not in name:
@@ -480,6 +588,9 @@ def spec_plan_fn(name: str, shape: list, cfg: dict, weight_map=None,
     meta["region"] = region["name"]
     meta["dst"] = region.get("dst")
     meta["src"] = effective_src(region)
+    search = region_search_cfg(region)
+    if search is not None:
+        meta["search"] = search
     return Plan(ops, tag=region["name"].upper(), meta=meta)
 
 

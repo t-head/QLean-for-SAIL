@@ -113,6 +113,133 @@ def fp8_channel_weight_quant(tensor: torch.Tensor):
     quantized = torch.clamp(quantized, qmin, qmax)
     return quantized.to(torch.float8_e4m3fn), scale.to(torch.float32)
 
+def _fp8_mse_divisor_search(
+    groups: torch.Tensor,
+    divisor_min: float,
+    divisor_max: float,
+    divisor_step: float,
+    refine_step: float | None = None,
+):
+    """Return per-group scales minimizing FP8 reconstruction MSE.
+
+    Optional refinement searches around each coarse optimum without regressing MSE.
+    """
+    if not torch.isfinite(groups).all():
+        raise ValueError("FP8 MSE search requires finite input values")
+    qtype = torch.float8_e4m3fn
+    qmin, qmax = torch.finfo(qtype).min, torch.finfo(qtype).max
+    eps = torch.finfo(torch.float32).eps
+    abs_max = groups.abs().max(dim=1)[0]
+    divisors = torch.arange(
+        divisor_min, divisor_max + divisor_step, divisor_step,
+        device=groups.device, dtype=torch.float32,
+    )
+    divisors = divisors[divisors <= divisor_max]
+    best_mse = torch.full(
+        abs_max.shape, float("inf"), device=groups.device, dtype=torch.float64,
+    )
+    best_scale = torch.clamp(abs_max / divisors[0], min=eps)
+    best_divisor = (
+        torch.full_like(abs_max, divisors[0]) if refine_step is not None else None
+    )
+
+    # Choose the scoring precision per row so rows stay independent of each other
+    # and streaming chunk boundaries, while syncing only once per search.
+    f32_max = torch.finfo(torch.float32).max
+    qmax_abs = max(abs(float(qmin)), abs(float(qmax)))
+    abs_max_d = abs_max.double()
+    min_divisor = float(divisor_min)
+    max_ref_scale = (abs_max_d / min_divisor if min_divisor > 0
+                     else torch.full_like(abs_max_d, float("inf")))
+    max_scale = torch.clamp(max_ref_scale, min=float(eps))
+    worst_square = (
+        (abs_max_d + qmax_abs * max_scale).square() * groups.shape[1]
+    )
+    stable_rows_mask = torch.isnan(worst_square) | (worst_square > float(f32_max))
+    n_rows = groups.shape[0]
+    n_stable = int(stable_rows_mask.sum().item())
+    all_stable = n_rows > 0 and n_stable == n_rows
+    mixed = 0 < n_stable < n_rows
+    if all_stable:
+        groups_d = groups.double()
+    if mixed:
+        stable_indices = stable_rows_mask.nonzero(as_tuple=True)[0]
+        groups_stable = groups.index_select(0, stable_indices).double()
+
+    def score(divisor):
+        scale = torch.clamp(abs_max / divisor, min=eps)
+        scale_expanded = scale.unsqueeze(1)
+        quantized = torch.clamp(groups / scale_expanded, qmin, qmax).to(qtype)
+        if all_stable:
+            error = groups_d - quantized.double() * scale_expanded.double()
+            mse = error.square().mean(dim=1)
+        else:
+            dequantized = quantized.float() * scale_expanded
+            error = groups - dequantized
+            mse = (error ** 2).mean(dim=1).double()
+            if mixed:
+                stable_scale = scale.index_select(0, stable_indices)
+                stable_error = (
+                    groups_stable
+                    - quantized.index_select(0, stable_indices).double()
+                    * stable_scale.unsqueeze(1).double()
+                )
+                mse.index_copy_(
+                    0, stable_indices, stable_error.square().mean(dim=1)
+                )
+        return mse, scale
+
+    for divisor in divisors:
+        mse, scale = score(divisor)
+        improved = mse < best_mse
+        best_mse = torch.where(improved, mse, best_mse)
+        best_scale = torch.where(improved, scale, best_scale)
+        if best_divisor is not None:
+            best_divisor = torch.where(improved, divisor, best_divisor)
+
+    if refine_step is not None:
+        offsets = torch.arange(
+            -divisor_step, divisor_step + refine_step, refine_step,
+            device=groups.device, dtype=torch.float32,
+        )
+        candidates = (best_divisor.unsqueeze(1) + offsets.unsqueeze(0)).clamp(
+            min=divisor_min, max=divisor_max)
+        for index in range(candidates.shape[1]):
+            mse, scale = score(candidates[:, index])
+            improved = mse < best_mse
+            best_mse = torch.where(improved, mse, best_mse)
+            best_scale = torch.where(improved, scale, best_scale)
+
+    return best_scale
+
+def fp8_channel_weight_quant_mse(
+    tensor: torch.Tensor,
+    divisor_min: float,
+    divisor_max: float,
+    divisor_step: float,
+    refine_step: float | None = None,
+):
+    """Return E4M3 weights and FP32 per-row scales using MSE-direct search."""
+    if tensor.dim() != 2:
+        raise ValueError(f"Expected 2D tensor, got {tensor.dim()}D")
+    if divisor_min <= 0 or divisor_max < divisor_min or divisor_step <= 0:
+        raise ValueError(
+            "Invalid MSE fp8 divisor grid: require min > 0, max >= min, step > 0; "
+            f"got min={divisor_min}, max={divisor_max}, step={divisor_step}"
+        )
+    if refine_step is not None and refine_step <= 0:
+        raise ValueError(f"refine_step must be > 0 when set; got {refine_step}")
+    if tensor.dtype != torch.float32:
+        tensor = tensor.float()
+    qtype = torch.float8_e4m3fn
+    qmin, qmax = torch.finfo(qtype).min, torch.finfo(qtype).max
+    best_scale = _fp8_mse_divisor_search(
+        tensor, divisor_min, divisor_max, divisor_step, refine_step)
+
+    scale = best_scale.unsqueeze(1)
+    quantized = torch.clamp(tensor / scale, qmin, qmax)
+    return quantized.to(qtype), scale.to(torch.float32)
+
 def fp8_block_weight_quant(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Return E4M3 weights and FP32 scales for complete 128x128 blocks.
 
@@ -159,6 +286,47 @@ def fp8_block_weight_quant(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Te
 
     return quantized, scales
 
+def fp8_block_weight_quant_mse(
+    weight: torch.Tensor,
+    divisor_min: float,
+    divisor_max: float,
+    divisor_step: float,
+    refine_step: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return E4M3 weights and FP32 per-block scales using MSE-direct search.
+
+    Both dimensions must be multiples of 128.
+    """
+    if weight.dim() != 2:
+        raise ValueError(f"Expected 2D tensor, got {weight.dim()}D")
+    rows, cols = weight.shape
+    if rows % 128 or cols % 128:
+        raise ValueError(
+            "FP8 blockwise MSE quantization requires both dimensions to be "
+            f"multiples of 128; got shape ({rows}, {cols})"
+        )
+    if divisor_min <= 0 or divisor_max < divisor_min or divisor_step <= 0:
+        raise ValueError(
+            "Invalid MSE fp8 divisor grid: require min > 0, max >= min, step > 0; "
+            f"got min={divisor_min}, max={divisor_max}, step={divisor_step}"
+        )
+    if refine_step is not None and refine_step <= 0:
+        raise ValueError(f"refine_step must be > 0 when set; got {refine_step}")
+    if weight.dtype != torch.float32:
+        weight = weight.float()
+    qtype = torch.float8_e4m3fn
+    qmin, qmax = torch.finfo(qtype).min, torch.finfo(qtype).max
+    num_row_blocks, num_col_blocks = rows // 128, cols // 128
+    blocks = (weight.reshape(num_row_blocks, 128, num_col_blocks, 128)
+              .permute(0, 2, 1, 3).reshape(-1, 128 * 128))
+    best_scale = _fp8_mse_divisor_search(
+        blocks, divisor_min, divisor_max, divisor_step, refine_step)
+
+    scales = best_scale.reshape(num_row_blocks, num_col_blocks)
+    scale_expanded = scales.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
+    quantized = torch.clamp(weight / scale_expanded, qmin, qmax)
+    return quantized.to(qtype), scales.to(torch.float32)
+
 @triton.jit
 def int8_block_weight_quant_kernel(x_ptr, y_ptr, s_ptr, M, N, BLOCK_SIZE: tl.constexpr):
     """Write INT8 weights and one absmax scale per square block."""
@@ -191,16 +359,52 @@ def int8_block_weight_quant(weight: torch.Tensor) -> tuple[torch.Tensor, torch.T
     int8_block_weight_quant_kernel[grid](weight, y, s, M, N, BLOCK_SIZE=block_size)
     return y, s
 
-def weight_quant_2D(tensor: torch.Tensor, scheme_name: str):
-    """Quantize a 2D tensor by scheme name."""
+def _fp8_channel_weight_quant_for_cfg(tensor: torch.Tensor, cfg: dict | None):
+    """Route FP8 channelwise quantization by scale_search: absmax (default) | mse (per-region cfg)."""
+    if cfg is None or cfg.get("scale_search", "absmax") != "mse":
+        return fp8_channel_weight_quant(tensor)
+    try:
+        divisor_min = cfg["mse_divisor_min"]
+        divisor_max = cfg["mse_divisor_max"]
+        divisor_step = cfg["mse_divisor_step"]
+    except KeyError as exc:
+        raise ValueError(
+            "scale_search='mse' requires mse_divisor_min, mse_divisor_max, "
+            "mse_divisor_step for FP8_DYNAMIC regions"
+        ) from exc
+    return fp8_channel_weight_quant_mse(
+        tensor, divisor_min, divisor_max, divisor_step,
+        refine_step=cfg.get("mse_refine_step") or None,
+    )
+
+def _fp8_block_weight_quant_for_cfg(tensor: torch.Tensor, cfg: dict | None):
+    """Route FP8 blockwise quantization by scale_search: absmax (default) | mse (per-region cfg)."""
+    if cfg is None or cfg.get("scale_search", "absmax") != "mse":
+        return fp8_block_weight_quant(tensor)
+    try:
+        divisor_min = cfg["mse_divisor_min"]
+        divisor_max = cfg["mse_divisor_max"]
+        divisor_step = cfg["mse_divisor_step"]
+    except KeyError as exc:
+        raise ValueError(
+            "scale_search='mse' requires mse_divisor_min, mse_divisor_max, "
+            "mse_divisor_step for FP8_BLOCK regions"
+        ) from exc
+    return fp8_block_weight_quant_mse(
+        tensor, divisor_min, divisor_max, divisor_step,
+        refine_step=cfg.get("mse_refine_step") or None,
+    )
+
+def weight_quant_2D(tensor: torch.Tensor, scheme_name: str, cfg: dict | None = None):
+    """Quantize a 2D tensor by scheme name and return weights and scales."""
     if scheme_name == "W8A8":
         quant_weight, scale_inv = int8_channel_weight_quant(tensor)
     elif scheme_name == "W8A8_BLOCK":
         quant_weight, scale_inv = int8_block_weight_quant(tensor)
     elif scheme_name == "FP8_DYNAMIC":
-        quant_weight, scale_inv = fp8_channel_weight_quant(tensor)
+        quant_weight, scale_inv = _fp8_channel_weight_quant_for_cfg(tensor, cfg)
     elif scheme_name == "FP8_BLOCK":
-        quant_weight, scale_inv = fp8_block_weight_quant(tensor)
+        quant_weight, scale_inv = _fp8_block_weight_quant_for_cfg(tensor, cfg)
     elif scheme_name == "MXFP4":
         quant_weight, scale_inv = downcast_to_mxfp(tensor, torch.uint8, axis=1)
     elif scheme_name == "NVFP4":
@@ -210,13 +414,16 @@ def weight_quant_2D(tensor: torch.Tensor, scheme_name: str):
 
     return quant_weight, scale_inv
 
-def weight_quant(tensor: torch.Tensor, scheme_name: str):
+def weight_quant(tensor: torch.Tensor, scheme_name: str, cfg: dict | None = None):
     """Return quantized weights and scales for a 2D tensor or a nonempty 3D batch."""
 
     if tensor.dim() == 2:
-        return weight_quant_2D(tensor, scheme_name)
+        return weight_quant_2D(tensor, scheme_name, cfg)
     elif tensor.dim() == 3:
-        outs = [weight_quant_2D(tensor[idx], scheme_name) for idx in range(tensor.shape[0])]
+        outs = [
+            weight_quant_2D(tensor[idx], scheme_name, cfg)
+            for idx in range(tensor.shape[0])
+        ]
         return tuple(torch.stack(parts) for parts in zip(*outs))
     else:
         raise ValueError(f"Unsupported tensor dimension: {tensor.dim()}")

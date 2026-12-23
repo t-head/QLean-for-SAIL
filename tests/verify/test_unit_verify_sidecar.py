@@ -40,9 +40,9 @@ def verify_case(tmp_path, tensor_factory, monkeypatch):
         case.ctx.close()
 
 
-def _emit(case, op=("quant", "x.weight", "W8A8"), *, shard="a.safetensors"):
+def _emit(case, op=("quant", "x.weight", "W8A8"), *, shard="a.safetensors", search=None):
     case.v.verify_op(op, case.weight, case.produced, case.ctx, shard, "x.weight",
-                     out_dir=str(case.directory))
+                     out_dir=str(case.directory), search=search)
 
 
 def _rows(case, shard="a.safetensors"):
@@ -133,12 +133,80 @@ def test_nonfinite_scale_records_violation_and_failed_summary(verify_case, caplo
     assert "Result: PASSED" not in caplog.text
 
 
-@pytest.mark.parametrize("scheme", ["FP8_DYNAMIC", "MXFP4"])
-@pytest.mark.parametrize("damaged", [False, True], ids=["valid", "damaged-scale"])
-def test_extended_formats_detect_scale_damage(verify_case, scheme, damaged):
+@pytest.mark.parametrize("damage", ["scale_nan", "scale_posinf", "scale_neginf", "weight_nan"])
+@pytest.mark.parametrize("via", ["ctx", "search"])
+def test_fp8_mse_nonfinite_output_is_checked_not_skipped(verify_case, damage, via):
     import torch
 
     case = verify_case
+    search = None
+    if via == "ctx":
+        case.ctx.transform_cfg["scale_search"] = "mse"
+    else:
+        search = {"scale_search": "mse", "mse_divisor_min": 224.0,
+                  "mse_divisor_max": 448.0, "mse_divisor_step": 8.0}
+    case.weight = torch.ones((2, 32), dtype=torch.float32)
+    raw = torch.zeros((2, 32), dtype=torch.uint8)
+    raw[:, 0] = torch.tensor([0x7E, 0xFE], dtype=torch.uint8)
+    raw = raw.view(torch.float8_e4m3fn)
+    scale = torch.tensor([[3.0], [5.0]], dtype=torch.float32)
+    if damage.startswith("scale"):
+        scale[0, 0] = {
+            "scale_nan": float("nan"),
+            "scale_posinf": float("inf"),
+            "scale_neginf": float("-inf"),
+        }[damage]
+    else:
+        raw[0, 1] = torch.tensor([0x7F], dtype=torch.uint8).view(torch.float8_e4m3fn)[0]
+    case.produced = [("x.weight", raw), ("x.weight_scale", scale)]
+
+    _emit(case, ("quant", "x.weight", "FP8_DYNAMIC"), search=search)
+
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["quant_mode"] == "fp8"
+    assert row["status"] == "violation"
+    assert "nonfinite=" in row["detail"]
+    assert case.ctx.stats == {"verify_rows": 1}
+
+
+@pytest.mark.parametrize("case_name", ["weight-columns", "scale-columns", "scale-rows"])
+def test_fp8_mse_malformed_shapes_record_error(verify_case, case_name):
+    import torch
+
+    case = verify_case
+    case.ctx.transform_cfg["scale_search"] = "mse"
+    case.weight = torch.zeros((2, 32), dtype=torch.float32)
+    raw = torch.zeros((2, 32), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scale = torch.ones((2, 1), dtype=torch.float32)
+    if case_name == "weight-columns":
+        raw = torch.zeros((2, 31), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    elif case_name == "scale-columns":
+        scale = torch.ones((2, 2), dtype=torch.float32)
+    else:
+        scale = torch.ones((3, 1), dtype=torch.float32)
+    case.produced = [("x.weight", raw), ("x.weight_scale", scale)]
+
+    _emit(case, ("quant", "x.weight", "FP8_DYNAMIC"))
+
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["quant_mode"] == "fp8"
+    assert row["numel"] == "64"
+    assert row["status"] == "error_ValueError"
+    assert row["violations"] == "-1"
+    assert "shape" in row["detail"]
+    assert case.ctx.stats == {"verify_rows": 1, "verify_errors": 1}
+
+
+@pytest.mark.parametrize("scheme", ["FP8_DYNAMIC", "MXFP4"])
+@pytest.mark.parametrize("damaged", [False, True], ids=["valid", "damaged-scale"])
+@pytest.mark.parametrize("scale_search", ["absmax", "mse"])
+def test_extended_formats_verify_scale_status(verify_case, scheme, damaged, scale_search):
+    import torch
+
+    case = verify_case
+    case.ctx.transform_cfg["scale_search"] = scale_search
     maximum = 448 if scheme == "FP8_DYNAMIC" else 6
     case.weight = torch.zeros((2, 32), dtype=torch.float32)
     case.weight[:, 0] = torch.tensor([maximum, -2 * maximum], dtype=torch.float32)
@@ -162,16 +230,150 @@ def test_extended_formats_detect_scale_damage(verify_case, scheme, damaged):
 
     row, = _rows(case)
     ratio = (28 if scheme == "FP8_DYNAMIC" else 6) if damaged else 0
+    skipped = scheme == "FP8_DYNAMIC" and damaged and scale_search == "mse"
     assert row == {
         "tensor_name": "x.weight", "out_name": "x.weight", "op_kind": "quant",
         "scheme": scheme, "quant_mode": "fp8" if scheme == "FP8_DYNAMIC" else "mxfp4",
-        "numel": "64", "violations": "2" if damaged else "0", "boundary": "0",
-        "max_over_ratio": str(ratio), "status": "violation" if damaged else "ok", "detail": "",
+        "numel": "64",
+        "violations": "-1" if skipped else "2" if damaged else "0",
+        "boundary": "-1" if skipped else "0",
+        "max_over_ratio": "-1" if skipped else str(ratio),
+        "status": "skipped_fp8_nonabsmax" if skipped else "violation" if damaged else "ok",
+        "detail": "",
     }
     assert case.ctx.stats == {"verify_rows": 1}
     for actual, expected in zip((case.weight, raw, scale), before):
         assert actual.dtype == expected.dtype and actual.shape == expected.shape
         torch.testing.assert_close(actual.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0)
+
+
+_MSE_SEARCH = {"scale_search": "mse", "mse_divisor_min": 224.0,
+               "mse_divisor_max": 448.0, "mse_divisor_step": 8.0}
+
+
+@pytest.mark.parametrize("ctx_search, search, damaged, status", [
+    ("mse", {"scale_search": "absmax"}, True, "violation"),
+    ("mse", {"scale_search": "absmax"}, False, "ok"),
+    ("absmax", _MSE_SEARCH, True, "skipped_fp8_nonabsmax"),
+    ("absmax", _MSE_SEARCH, False, "ok"),
+    (None, _MSE_SEARCH, True, "skipped_fp8_nonabsmax"),
+])
+def test_verify_op_search_overrides_ctx_transform_cfg(
+    verify_case, ctx_search, search, damaged, status,
+):
+    import torch
+
+    case = verify_case
+    if ctx_search is not None:
+        case.ctx.transform_cfg["scale_search"] = ctx_search
+    case.weight = torch.zeros((2, 32), dtype=torch.float32)
+    case.weight[:, 0] = torch.tensor([448, -896], dtype=torch.float32)
+    raw = torch.zeros((2, 32), dtype=torch.uint8)
+    raw[:, 0] = torch.tensor([0x7E, 0xFE], dtype=torch.uint8)
+    raw = raw.view(torch.float8_e4m3fn)
+    scale = torch.tensor([[1], [2]], dtype=torch.float32)
+    if damaged:
+        scale.mul_(2)
+    case.produced = [("x.weight", raw), ("x.weight_scale", scale)]
+
+    _emit(case, ("quant", "x.weight", "FP8_DYNAMIC"), search=search)
+
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["status"] == status
+    if status == "violation":
+        assert row["violations"] == "2"
+        assert row["max_over_ratio"] == "28"
+    elif status == "ok":
+        assert row["violations"] == "0"
+        assert row["max_over_ratio"] == "0"
+    assert case.ctx.stats == {"verify_rows": 1}
+
+
+_SEARCH_VERIFY_CALLS = []
+_LEGACY_VERIFY_CALLS = []
+
+
+def _search_verify(op, weight, produced, ctx, file_name, name, *, out_dir, search=None):
+    from qlean.modifiers_engine._runtime import verify
+
+    _SEARCH_VERIFY_CALLS.append(search)
+    verify.verify_op(op, weight, produced, ctx, file_name, name,
+                     out_dir=out_dir, search=search)
+
+
+def _legacy_verify(op, weight, produced, ctx, file_name, name):
+    _LEGACY_VERIFY_CALLS.append((op, file_name, name))
+
+
+_REGION_CFG = {"_regions": [
+    {"name": "fp8", "match": "*.weight", "dst": "FP8_DYNAMIC", **{
+        "scale_search": "mse", "mse_divisor_min": 224.0,
+        "mse_divisor_max": 448.0, "mse_divisor_step": 8.0}},
+    {"name": "fallback", "match": "*"},
+]}
+
+
+def test_make_hooks_passes_region_search_to_verify_with_search_param(verify_case, tensor_factory):
+    from functools import partial
+    from qlean.modifiers_engine._runtime.plan import make_hooks
+    from qlean.modifiers_engine._runtime.region_router import spec_plan_fn
+
+    case = verify_case
+    _SEARCH_VERIFY_CALLS.clear()
+    case.ctx.transform_cfg = dict(_REGION_CFG)
+    weight = tensor_factory((2, 8), seed=4)
+    process, _ = make_hooks(
+        spec_plan_fn, verify=partial(_search_verify, out_dir=str(case.directory)))
+
+    process(case.ctx, "a.safetensors", "x.weight", weight)
+
+    assert _SEARCH_VERIFY_CALLS == [{
+        "scale_search": "mse", "mse_divisor_min": 224.0,
+        "mse_divisor_max": 448.0, "mse_divisor_step": 8.0,
+    }]
+
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["status"] in ("ok", "skipped_fp8_nonabsmax")
+
+
+def test_make_hooks_accepts_legacy_verify_without_search_param(verify_case, tensor_factory):
+    from qlean.modifiers_engine._runtime.plan import make_hooks
+    from qlean.modifiers_engine._runtime.region_router import spec_plan_fn
+
+    case = verify_case
+    _LEGACY_VERIFY_CALLS.clear()
+    case.ctx.transform_cfg = dict(_REGION_CFG)
+    weight = tensor_factory((2, 8), seed=4)
+    process, _ = make_hooks(spec_plan_fn, verify=_legacy_verify)
+
+    process(case.ctx, "a.safetensors", "x.weight", weight)
+
+    (op, file_name, name), = _LEGACY_VERIFY_CALLS
+    assert op == ("quant", "x.weight", "FP8_DYNAMIC", None)
+    assert (file_name, name) == ("a.safetensors", "x.weight")
+
+
+def test_make_hooks_detects_search_on_partial_verify_op(verify_case):
+    import torch
+    from functools import partial
+    from qlean.modifiers_engine._runtime.plan import make_hooks
+    from qlean.modifiers_engine._runtime.region_router import spec_plan_fn
+
+    case = verify_case
+    case.ctx.transform_cfg = dict(_REGION_CFG)
+    weight = torch.ones((2, 32), dtype=torch.float32)
+    weight[0, 1] = 3.0
+    process, _ = make_hooks(
+        spec_plan_fn, verify=partial(case.v.verify_op, out_dir=str(case.directory)))
+
+    outputs = dict(process(case.ctx, "a.safetensors", "x.weight", weight))
+
+    assert set(outputs) == {"x.weight", "x.weight_scale"}
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["status"] in ("ok", "skipped_fp8_nonabsmax")
 
 
 @pytest.mark.parametrize("scheme, batched, status, numel", [
@@ -267,4 +469,125 @@ def test_shard_switch_and_retry_overwrite_instead_of_append(verify_case):
     _emit(case)
     assert len(_rows(case)) == 1
     assert len(_rows(case, "b.safetensors")) == 1
+    assert case.ctx.stats == {"verify_rows": 1}
+
+
+@pytest.mark.parametrize("scale_value", [0.0, -1.0], ids=["zero", "negative"])
+def test_fp8_mse_nonpositive_scale_records_violation(verify_case, scale_value):
+    import torch
+
+    case = verify_case
+    case.ctx.transform_cfg["scale_search"] = "mse"
+    case.weight = torch.zeros((2, 32), dtype=torch.float32)
+    raw = torch.zeros((2, 32), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scale = torch.full((2, 1), scale_value, dtype=torch.float32)
+    case.produced = [("x.weight", raw), ("x.weight_scale", scale)]
+
+    _emit(case, ("quant", "x.weight", "FP8_DYNAMIC"))
+
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["quant_mode"] == "fp8"
+    assert row["status"] == "violation"
+    assert row["violations"] == "2"
+    assert row["detail"] == "nonpositive_scales=2"
+    assert case.ctx.stats == {"verify_rows": 1}
+
+
+@pytest.mark.parametrize("damage_row", [None, 0, 2], ids=["valid", "damage-first", "damage-late"])
+def test_fp8_mse_scale_state_checks_all_chunks(verify_case, monkeypatch, damage_row):
+    import torch
+
+    case = verify_case
+    monkeypatch.setattr(case.v, "VERIFY_CHUNK_ELEMS", 32)
+    case.ctx.transform_cfg["scale_search"] = "mse"
+    weight = torch.zeros((4, 32), dtype=torch.float32)
+    weight[:, 0] = torch.tensor([448.0, -896.0, 224.0, -112.0], dtype=torch.float32)
+    raw = torch.zeros((4, 32), dtype=torch.uint8)
+    raw[:, 0] = torch.tensor([0x7E, 0xFE, 0x7E, 0xFE], dtype=torch.uint8)
+    raw = raw.view(torch.float8_e4m3fn)
+    scale = (weight.abs().max(dim=1, keepdim=True)[0] / 448.0).float()
+    if damage_row is not None:
+        scale[damage_row] *= 2
+    case.weight = weight
+    case.produced = [("x.weight", raw), ("x.weight_scale", scale)]
+
+    _emit(case, ("quant", "x.weight", "FP8_DYNAMIC"))
+
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["numel"] == "128"
+    assert row["status"] == ("skipped_fp8_nonabsmax" if damage_row is not None else "ok")
+    assert case.ctx.stats == {"verify_rows": 1}
+
+
+def test_streamed_lazy_weight_records_skip_row(verify_case):
+    from qlean.modifiers_engine._runtime.context import LazyWeight
+
+    case = verify_case
+    weight = LazyWeight("x.weight", [4, 64], "F8_E4M3", 2)
+
+    case.v.verify_op(
+        ("quant", "x.weight", "FP8_DYNAMIC"), weight, [], case.ctx,
+        "a.safetensors", "x.weight", out_dir=str(case.directory),
+    )
+
+    row, = _rows(case)
+    assert row == {
+        "tensor_name": "x.weight", "out_name": "x.weight", "op_kind": "quant",
+        "scheme": "FP8_DYNAMIC", "quant_mode": "fp8", "numel": "256",
+        "violations": "-1", "boundary": "-1", "max_over_ratio": "-1",
+        "status": "skipped_streamed", "detail": "",
+    }
+    assert case.ctx.stats == {"verify_rows": 1}
+    case.v.close_writer()
+    case.v.write_verify_summary(
+        str(case.directory), [("a.safetensors", "unused")], case.ctx.stats,
+    )
+    info = json.loads((case.directory / "verify_run_info.json").read_text())
+    assert info["by_scheme_status"] == {"FP8_DYNAMIC|skipped_streamed": 1}
+    assert info["cross_check"] == {
+        "stats_verify_rows": 1, "stats_verify_errors": 0,
+        "rows_match": True, "errors_match": True,
+    }
+    with (case.directory / "verify_summary.csv").open(newline="", encoding="utf-8") as handle:
+        summary, = csv.DictReader(handle)
+    assert summary["skipped"] == "1" and summary["violation"] == "0"
+
+
+def test_streamed_chunk_path_calls_verify_and_records_skip(verify_case, monkeypatch):
+    import torch
+    from functools import partial
+    from qlean.modifiers_engine._runtime import plan as plan_module
+    from qlean.modifiers_engine._runtime.context import LazyWeight
+    from qlean.modifiers_engine._runtime.plan import make_hooks
+    from qlean.modifiers_engine._runtime.region_router import spec_plan_fn
+
+    case = verify_case
+    _SEARCH_VERIFY_CALLS.clear()
+    case.ctx.transform_cfg = dict(_REGION_CFG)
+    produced = [
+        ("x.weight", torch.zeros((4, 64), dtype=torch.float8_e4m3fn)),
+        ("x.weight_scale", torch.ones((4, 1), dtype=torch.float32)),
+    ]
+    monkeypatch.setattr(
+        plan_module, "_stream_row_wise_quant", lambda ctx, name, weight, plan: produced,
+    )
+    process, _ = make_hooks(
+        spec_plan_fn, verify=partial(_search_verify, out_dir=str(case.directory)),
+    )
+    weight = LazyWeight("x.weight", [4, 64], "F8_E4M3", 2)
+
+    result = process(case.ctx, "a.safetensors", "x.weight", weight)
+
+    assert result == produced
+    assert _SEARCH_VERIFY_CALLS == [{
+        "scale_search": "mse", "mse_divisor_min": 224.0,
+        "mse_divisor_max": 448.0, "mse_divisor_step": 8.0,
+    }]
+    row, = _rows(case)
+    assert row["scheme"] == "FP8_DYNAMIC"
+    assert row["quant_mode"] == "fp8"
+    assert row["numel"] == "256"
+    assert row["status"] == "skipped_streamed"
     assert case.ctx.stats == {"verify_rows": 1}
