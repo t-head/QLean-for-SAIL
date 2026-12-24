@@ -33,11 +33,9 @@ The directory is created when the first shard is processed and the summary files
 
 ## Coverage
 
-Verified: 2D `W8A8`, `FP8_DYNAMIC`, `MXFP4`; 2D and 3D `NVFP4`.
+Verified: 2D `W8A8`, `FP8_DYNAMIC`, `MXFP4`, `MXFP8`; 2D and 3D `NVFP4`. `MXFP8` uses the E4M3 per-group bound.
 
 Other schemes and unsupported dimensions are recorded as `skipped_scheme` or `skipped_<N>d`.
-
-Other schemes are recorded as `skipped`.
 
 ## Reading the Result
 
