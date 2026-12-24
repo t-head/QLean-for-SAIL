@@ -191,6 +191,33 @@ def test_unsupported_checks_are_skipped_not_passed(verify_case, scheme, batched,
     assert case.ctx.stats == {"verify_rows": 1}
 
 
+@pytest.mark.parametrize("damaged", [False, True], ids=["valid", "damaged-expert"])
+def test_mxfp8_fused_experts_are_bound_checked(verify_case, damaged):
+    import torch
+
+    case = verify_case
+    case.weight = torch.zeros(2, 2, 32, dtype=torch.float32)
+    case.weight[:, :, 0] = 448
+    raw = torch.zeros_like(case.weight).to(torch.float8_e4m3fn)
+    raw[:, :, 0] = 448
+    scale = torch.full((2, 2, 1), 127, dtype=torch.uint8)
+    if damaged:
+        raw[1, 0, 0] = 0
+    case.produced = [("x.weight", raw), ("x.weight_scale", scale)]
+
+    _emit(case, ("quant", "x.weight", "MXFP8"))
+
+    row, = _rows(case)
+    assert row == {
+        "tensor_name": "x.weight", "out_name": "x.weight", "op_kind": "quant",
+        "scheme": "MXFP8", "quant_mode": "mxfp8", "numel": "128",
+        "violations": "1" if damaged else "0", "boundary": "0",
+        "max_over_ratio": "28" if damaged else "0",
+        "status": "violation" if damaged else "ok", "detail": "",
+    }
+    assert case.ctx.stats == {"verify_rows": 1}
+
+
 def test_nvfp4_quant_is_bound_checked(verify_case):
     import torch
     from qlean.utils.nvfp4_quant import nvfp4_weight_quant

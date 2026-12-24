@@ -391,7 +391,18 @@ def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir) -> None:
     try:
         w_ref = op_input_view(op, weight)
         numel = w_ref.numel()
-        if w_ref.dim() != 2:
+        if w_ref.dim() == 3 and quant_mode == "mxfp8":
+            # Fused experts: check each 2D slice with its own group scales.
+            qw, qs = _produced_pair(op, produced)
+            parts = [_bound_check_chunked(w_ref[e], qw[e], qs[e], quant_mode, dequant_fn)
+                     for e in range(w_ref.shape[0])]
+            result = {
+                "violations": sum(p["violations"] for p in parts),
+                "nonfinite": sum(p["nonfinite"] for p in parts),
+                "boundary": sum(p["boundary"] for p in parts),
+                "max_over_ratio": max(p["max_over_ratio"] for p in parts),
+            }
+        elif w_ref.dim() != 2:
             # 3D quantization scales [E, rows, 1] differ from flattened reference scales [E].
             status = f"skipped_{w_ref.dim()}d"
         else:
