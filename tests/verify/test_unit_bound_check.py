@@ -185,6 +185,30 @@ def test_mxfp8_bound_uses_e4m3_range(tensor_factory):
     assert result["max_over_ratio"] == 0.0
 
 
+@pytest.mark.parametrize("peak, expected_scale", [
+    (0.0, 2.0 ** -127),
+    (448.0 * 2.0 ** -55, 2.0 ** -55),
+], ids=["zero", "tiny-nonzero"])
+def test_mxfp8_bound_matches_encoder_for_tiny_groups(peak, expected_scale):
+    import torch
+    from qlean.utils.bound_check import compute_bound_check
+
+    weight = torch.zeros(1, 32)
+    weight[0, 0] = peak
+    result, bound = compute_bound_check(
+        weight, torch.zeros_like(weight), 16.0, quant_mode="mxfp8",
+        return_bound=True, skip_tail_stats=True,
+    )
+
+    torch.testing.assert_close(
+        bound, torch.full_like(weight, 16.0 * expected_scale), rtol=0, atol=0)
+    assert result["violations"] == int(peak != 0.0)
+    if peak:
+        assert result["max_over_ratio"] > 1.0
+    else:
+        assert result["max_over_ratio"] == 0.0
+
+
 def test_nvfp4_bound_allows_clipping_and_catches_wrong_codes():
     import torch
     from qlean.utils.bound_check import compute_nvfp4_bound_check

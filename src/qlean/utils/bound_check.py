@@ -348,7 +348,12 @@ def compute_group_scale_from_ref(w_ref: torch.Tensor, group_size: int = 32,
     group_max = w_grouped.abs().max(dim=2).values  # [C, n_groups]
 
     # E8M0 scale = 2^ceil(log2(max / max_rep)); E2M1 max is 6.0, E4M3 max is 448.0.
-    scale = torch.pow(2.0, torch.ceil(torch.log2(group_max / max_rep + 1e-15)))
+    if max_rep == 448.0:
+        raw_scale = (group_max.float() / max_rep).contiguous()
+        scale_bits = (raw_scale.view(torch.int32) + 0x007FFFFF) & 0x7F800000
+        scale = scale_bits.view(torch.float32).clamp_min(2.0 ** -127)
+    else:
+        scale = torch.pow(2.0, torch.ceil(torch.log2(group_max / max_rep + 1e-15)))
     return scale
 
 
