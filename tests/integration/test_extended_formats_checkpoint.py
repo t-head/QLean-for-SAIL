@@ -217,7 +217,7 @@ def _assert_compressed_config(config, scheme):
     assert qconfig["format"] == {
         "W8A8": "int-quantized", "FP8_DYNAMIC": "float-quantized",
         "FP8_BLOCK": "float-quantized", "MXFP4": "mxfp4-pack-quantized",
-        "NVFP4": "nvfp4-pack-quantized",
+        "MXFP8": "mxfp8-quantized", "NVFP4": "nvfp4-pack-quantized",
     }[scheme]
     assert set(qconfig["config_groups"]) == {scheme}
     group = qconfig["config_groups"][scheme]
@@ -229,7 +229,7 @@ def _assert_compressed_config(config, scheme):
     assert group["weights"]["dynamic"] is False
     assert group["weights"]["strategy"] == {
         "W8A8": "channel", "FP8_DYNAMIC": "channel", "FP8_BLOCK": "block",
-        "MXFP4": "group", "NVFP4": "tensor_group",
+        "MXFP4": "group", "MXFP8": "group", "NVFP4": "tensor_group",
     }[scheme]
     assert set(qconfig["ignore"]) == {"lm_head"}
     if scheme == "NVFP4":
@@ -252,6 +252,10 @@ def _assert_compressed_config(config, scheme):
         assert activation["group_size"] == 128
     elif scheme == "MXFP4":
         assert group["weights"]["group_size"] == activation["group_size"] == 32
+    elif scheme == "MXFP8":
+        assert group["weights"]["group_size"] == activation["group_size"] == 32
+        # E8M0 scales are uint8 in the scheme; post_train() strips the dtype hint.
+        assert "scale_dtype" not in group["weights"]
 
 
 @pytest.mark.parametrize("backend,scheme,naming", [
@@ -261,6 +265,8 @@ def _assert_compressed_config(config, scheme):
     pytest.param("new", "FP8_BLOCK", "dot", marks=pytest.mark.cpu),
     pytest.param("new", "MXFP4", "underscore", marks=pytest.mark.gpu),
     pytest.param("new", "MXFP4", "dot", marks=pytest.mark.gpu),
+    pytest.param("new", "MXFP8", "underscore", marks=pytest.mark.gpu),
+    pytest.param("new", "MXFP8", "dot", marks=pytest.mark.gpu),
     pytest.param("legacy", "FP8_DYNAMIC", "underscore", marks=pytest.mark.gpu),
     pytest.param("legacy", "FP8_BLOCK", "underscore", marks=pytest.mark.gpu),
     pytest.param("legacy", "MXFP4", "underscore", marks=pytest.mark.gpu),
@@ -288,6 +294,11 @@ def test_bf16_to_extended_format_checkpoint(checkpoint_factory, build_conversion
     for name, factor in (("x.weight", 1), ("y.weight", 2)):
         if scheme == "MXFP4":
             codes = torch.tensor([0xF7, 0xA2, 0x10, 0x69], dtype=torch.uint8).repeat(128, 16)
+            scale = torch.full((128, 4), 127 if factor == 1 else 128, dtype=torch.uint8)
+        elif scheme == "MXFP8":
+            # E4M3 codes are the row itself; E8M0 byte 127/128 = 2**0/2**1 covers
+            # the 448 and 896 group maxima.
+            codes = torch.tensor(row, dtype=torch.float32).repeat(128, 16).to(torch.float8_e4m3fn)
             scale = torch.full((128, 4), 127 if factor == 1 else 128, dtype=torch.uint8)
         else:
             codes = torch.tensor(row, dtype=torch.float32).repeat(128, 16).to(torch.float8_e4m3fn)
@@ -704,6 +715,40 @@ def test_expert_fused_to_nvfp4_checkpoint(checkpoint_factory, build_conversion, 
     report = json.loads((case.output / "qlean_verify" / "verify_run_info.json").read_text())
     assert report["error_rows"] == 0 and report["violation_shards"] == 0
     assert report["by_scheme_status"] == {"NVFP4|ok": 1}
+
+
+@pytest.mark.gpu
+def test_expert_unpack_to_mxfp8_checkpoint(checkpoint_factory, build_conversion, recipe_factory):
+    import torch
+
+    copies = _copies()
+    row = [448, -448, 1, -1, 0, 0.5, -0.5, 4]
+    # K=32 is one MXFP8 group whose absmax 448 maps to E8M0 byte 127 (2**0), so
+    # the E4M3 codes are the row itself.
+    weight = torch.tensor(row, dtype=torch.bfloat16).repeat(2, 4, 4)
+    case = checkpoint_factory(text_quant=True, expert_markers=True, custom_shards=[
+        {"x.gate_up_proj": weight, "x.bias": copies["x.bias"]},
+        {"lm_head.weight": copies["lm_head.weight"]}])
+    recipe = _engine_recipe(recipe_factory, [
+        {"name": "experts", "match": "x.gate_up_proj", "dst": "MXFP8", "expert_mode": "unpack"},
+    ], primary_scheme="MXFP8", scale_naming="underscore", verify="bound")
+    conversion = build_conversion(case, custom_recipe=recipe)
+
+    codes = torch.tensor(row, dtype=torch.float32).repeat(4, 4).to(torch.float8_e4m3fn)
+    expected = dict(copies)
+    for expert in range(2):
+        base = f"x.{expert}.gate_up_proj.weight"
+        expected[base] = codes
+        expected[f"{base}_scale"] = torch.full((4, 1), 127, dtype=torch.uint8)
+    source_of = {**{key: key for key in copies},
+                 **{key: "x.gate_up_proj" for key in expected if key.startswith("x.0.")
+                    or key.startswith("x.1.")}}
+    config = _run_and_check(case, conversion, expected, source_of)
+    _assert_compressed_config(config, "MXFP8")
+    assert config["expert_dtype"] == config["text_config"]["expert_dtype"] == "fp8"
+    report = json.loads((case.output / "qlean_verify" / "verify_run_info.json").read_text())
+    assert report["error_rows"] == 0 and report["violation_shards"] == 0
+    assert report["by_scheme_status"] == {"MXFP8|ok": 2}
 
 
 @pytest.mark.parametrize("kind", [

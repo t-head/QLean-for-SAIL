@@ -30,6 +30,7 @@ HALF_MAX_GAP = {
     'int8': 0.5,
     'fp8': 16.0,
     'mxfp4': 1.0,
+    'mxfp8': 16.0,
     'int4': 0.5,
 }
 
@@ -177,6 +178,35 @@ def dequantize_mxfp4_scale32(weight: torch.Tensor, scale: torch.Tensor) -> torch
     return out_padded[..., :K].to(torch.float32)
 
 
+def dequantize_mxfp8(weight: torch.Tensor, scale: torch.Tensor,
+                     group_size: int = 32) -> torch.Tensor:
+    """Rebuild FP32 MXFP8 weights from E4M3 codes and uint8 E8M0 group scales.
+
+    The kernel pads K to a multiple of ``group_size``; pad with zeros before the
+    grouped multiply and crop back. An E8M0 byte of 0xFF decodes to +inf; callers
+    must treat a non-finite reconstruction as an error, not a pass.
+    """
+    if scale.dtype != torch.uint8:
+        raise TypeError(
+            f"dequantize_mxfp8 expects scale dtype=torch.uint8, got {scale.dtype}"
+        )
+    fp32 = weight.to(torch.float32)
+    dq_scale = _e8m0_to_float32(scale)
+    *batch_dims, K = fp32.shape
+    n_groups = dq_scale.shape[-1]
+    padded_K = n_groups * group_size
+    if padded_K < K:
+        raise ValueError(
+            f"dequantize_mxfp8: {n_groups} groups x {group_size} cover {padded_K} "
+            f"columns, fewer than K={K}"
+        )
+    if padded_K != K:
+        fp32 = F.pad(fp32, (0, padded_K - K))
+    grouped = fp32.reshape(*batch_dims, n_groups, group_size)
+    out = (grouped * dq_scale.unsqueeze(-1)).reshape(*batch_dims, padded_K)
+    return out[..., :K]
+
+
 # =============================================================================
 # acext INT4 (W4A8, quint4x2 / int8-mma) unpack: inverse of the forward pack swizzle chain.
 # Forward pack: utils/pack_acext_int4.py (bit-exact with the old acext ops); keep both in sync.
@@ -289,15 +319,18 @@ def compute_channel_scale_from_ref(w_ref: torch.Tensor, max_rep: float) -> torch
     return torch.clamp(scale, min=eps)
 
 
-def compute_group_scale_from_ref(w_ref: torch.Tensor, group_size: int = 32) -> torch.Tensor:
+def compute_group_scale_from_ref(w_ref: torch.Tensor, group_size: int = 32,
+                                 max_rep: float = 6.0) -> torch.Tensor:
     """
-    Recompute the MXFP4 per-group E8M0 scale from w_ref alone.
+    Recompute the MXFP per-group E8M0 scale from w_ref alone.
 
-    MXFP4 scale = 2^ceil(log2(group_max / 6))
+    scale = 2^ceil(log2(group_max / max_rep)); MXFP4 uses max_rep=6 (E2M1 max),
+    MXFP8 uses max_rep=448 (E4M3 max).
 
     Args:
         w_ref: original weights, shape [C, K] or higher
         group_size: elements per group (default 32)
+        max_rep: largest representable magnitude of the format
 
     Returns:
         scale tensor, shape [C, ceil(K/group_size)]
@@ -306,7 +339,7 @@ def compute_group_scale_from_ref(w_ref: torch.Tensor, group_size: int = 32) -> t
         w_ref = w_ref.flatten(1)  # [C, K]
 
     C, K = w_ref.shape
-    # Group the columns; zero-pad a short tail to match the padded_K logic of MXFP4 dequant.
+    # Group the columns; zero-pad a short tail to match the padded_K logic of MXFP dequant.
     n_groups = math.ceil(K / group_size)
     padded_K = n_groups * group_size
     if padded_K != K:
@@ -314,9 +347,13 @@ def compute_group_scale_from_ref(w_ref: torch.Tensor, group_size: int = 32) -> t
     w_grouped = w_ref.view(C, n_groups, group_size)
     group_max = w_grouped.abs().max(dim=2).values  # [C, n_groups]
 
-    # E8M0 scale = 2^ceil(log2(max / 6))
-    # E2M1 max value = 6.0
-    scale = torch.pow(2.0, torch.ceil(torch.log2(group_max / 6.0 + 1e-15)))
+    # E8M0 scale = 2^ceil(log2(max / max_rep)); E2M1 max is 6.0, E4M3 max is 448.0.
+    if max_rep == 448.0:
+        raw_scale = (group_max.float() / max_rep).contiguous()
+        scale_bits = (raw_scale.view(torch.int32) + 0x007FFFFF) & 0x7F800000
+        scale = scale_bits.view(torch.float32).clamp_min(2.0 ** -127)
+    else:
+        scale = torch.pow(2.0, torch.ceil(torch.log2(group_max / max_rep + 1e-15)))
     return scale
 
 
@@ -406,7 +443,8 @@ def compute_bound_check(w_ref: torch.Tensor, w_recon: torch.Tensor,
         w_ref: original weights (float32)
         w_recon: dequantized weights (float32)
         half_max_gap: max half-gap of the format
-        quant_mode: 'int8', 'fp8', 'mxfp4', 'int4' (int4 covers the absmax path only)
+        quant_mode: 'int8', 'fp8', 'mxfp4', 'mxfp8', 'int4'
+            (int4 covers the absmax path only)
         group_size: MXFP group size (default 32)
         return_bound: whether to also return the bound tensor
         skip_tail_stats: keep violations / boundary / max_over_ratio and skip the three
@@ -426,6 +464,8 @@ def compute_bound_check(w_ref: torch.Tensor, w_recon: torch.Tensor,
         scale = compute_channel_scale_from_ref(w_ref, max_rep=448.0)
     elif quant_mode == 'mxfp4':
         scale = compute_group_scale_from_ref(w_ref, group_size)
+    elif quant_mode == 'mxfp8':
+        scale = compute_group_scale_from_ref(w_ref, group_size, max_rep=448.0)
     elif quant_mode == 'int4':
         # absmax path: scale = clamp(absmax/7, eps); the mse path is out of scope
         scale = compute_channel_scale_from_ref(w_ref, max_rep=7.0)
@@ -434,7 +474,8 @@ def compute_bound_check(w_ref: torch.Tensor, w_recon: torch.Tensor,
 
     bound = scale.abs() * half_max_gap
 
-    if quant_mode == 'mxfp4':
+    # broadcast bound to w_ref shape
+    if quant_mode in ('mxfp4', 'mxfp8'):
         original_shape = w_ref.shape
         flat_cols = math.prod(original_shape[1:]) if w_ref.dim() > 1 else original_shape[0]
         bound = bound.unsqueeze(-1).expand(-1, -1, group_size).reshape(w_ref.shape[0], -1)

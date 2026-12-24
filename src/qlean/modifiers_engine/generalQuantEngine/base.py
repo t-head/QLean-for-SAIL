@@ -136,10 +136,13 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
                     "dst=acext_int4"
                 )
         self._validate_passthrough_export()
-        nvfp4_regions = [r.get("name") for r in self.regions if r.get("dst") == "NVFP4"]
-        if nvfp4_regions and self._sglang_wa_enabled():
+        wa_incompatible = [
+            r.get("name") for r in self.regions
+            if r.get("dst") in ("NVFP4", "MXFP8")
+        ]
+        if wa_incompatible and self._sglang_wa_enabled():
             raise ValueError(
-                f"sglang_wa is not supported with NVFP4 regions {nvfp4_regions} "
+                f"sglang_wa is not supported with NVFP4/MXFP8 regions {wa_incompatible} "
                 f"(sglang_wa={self.sglang_wa!r}; 'auto' enables it for an MXFP4 "
                 "destination or MXFP4 passthrough). Set sglang_wa: false"
             )
@@ -366,6 +369,7 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
         "acext_int4": "int4",
         "MXFP4": "fp4",
         "NVFP4": "fp4",
+        "MXFP8": "fp8",
     }
 
     def _update_expert_dtype(self, config_file: str, paths: list) -> None:
