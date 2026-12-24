@@ -17,6 +17,7 @@ from qlean.utils.bound_check import (
     dequantize_int8_per_channel,
     dequantize_fp8_per_channel,
     dequantize_mxfp4,
+    dequantize_mxfp8,
     unpack_int4_acext,
 )
 from qlean.modifiers_engine._runtime.plan import (
@@ -31,6 +32,7 @@ SCHEME_TABLE = {
     "W8A8": ("int8", dequantize_int8_per_channel),
     "FP8_DYNAMIC": ("fp8", dequantize_fp8_per_channel),
     "MXFP4": ("mxfp4", dequantize_mxfp4),
+    "MXFP8": ("mxfp8", dequantize_mxfp8),
 }
 
 MXFP4_GROUP_SIZE = 32
@@ -153,9 +155,11 @@ def _bound_check_chunked(w_ref, qw, qs, quant_mode: str, dequant_fn) -> dict:
         # Compute in fp32 to match the offline CLI's bounds.
         ref = w_ref[start:end].float()
         recon = dequant_fn(qw[start:end], qs[start:end]).float()
-        if recon.shape[-1] > cols:
-            # MXFP4 dequantization includes group-alignment padding.
-            recon = recon[..., :cols]
+        if recon.shape != ref.shape:
+            raise ValueError(
+                f"verify dequantized shape {list(recon.shape)} does not match "
+                f"reference shape {list(ref.shape)}"
+            )
         part = compute_bound_check(
             ref, recon, half_max_gap, quant_mode=quant_mode,
             group_size=MXFP4_GROUP_SIZE, skip_tail_stats=True,

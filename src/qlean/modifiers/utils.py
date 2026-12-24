@@ -13,7 +13,9 @@ from safetensors.torch import load_file, save_file
 
 from typing import Tuple, Dict, List
 
-from compressed_tensors.quantization import QuantizationScheme, preset_name_to_scheme
+from compressed_tensors.quantization import (
+    QuantizationArgs, QuantizationScheme, preset_name_to_scheme,
+)
 import triton
 import triton.language as tl
 from compressed_tensors.utils import getattr_chain
@@ -35,6 +37,11 @@ __all__ = [
 ]
 
 FP8_SCALE_SUFFIXES = ["_scale_inv", ".scale"]
+
+# Row chunks bound finite-scan and MXFP8 encoder temporaries.
+_FINITE_CHUNK_ELEMS = 32 << 20
+_MXFP8_CHUNK_ELEMS = 32 << 20
+
 
 def load_file_to_cuda(path: str) -> dict:
     """Load a safetensors file on CPU, then move every tensor to the default CUDA device."""
@@ -191,6 +198,49 @@ def int8_block_weight_quant(weight: torch.Tensor) -> tuple[torch.Tensor, torch.T
     int8_block_weight_quant_kernel[grid](weight, y, s, M, N, BLOCK_SIZE=block_size)
     return y, s
 
+
+def _assert_finite_rows(tensor: torch.Tensor, scheme_name: str) -> None:
+    """Reject NaN/Inf weights before MX encoding produces invalid E8M0 scales."""
+    cols = max(1, tensor.shape[-1])
+    step = max(1, _FINITE_CHUNK_ELEMS // cols)
+    for start in range(0, tensor.shape[0], step):
+        if not bool(torch.isfinite(tensor[start:start + step]).all()):
+            raise ValueError(f"{scheme_name} quantization requires finite weights")
+
+
+def mxfp8_weight_quant(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return E4M3 weights and uint8 E8M0 scales for 32-element groups along K."""
+    if weight.dim() != 2:
+        raise ValueError(f"MXFP8 quantization requires a 2D tensor, got {weight.dim()}D")
+    if weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"MXFP8 quantization requires bf16/fp16/fp32 input, got {weight.dtype}")
+    _assert_finite_rows(weight, "MXFP8")
+
+    rows, cols = weight.shape
+    if cols % 32:
+        raise ValueError(f"MXFP8 quantization requires K divisible by 32, got K={cols}")
+    groups = cols // 32
+    quantized = torch.empty_like(weight, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(rows, groups, dtype=torch.uint8, device=weight.device)
+    step = max(1, _MXFP8_CHUNK_ELEMS // max(1, cols))
+
+    for start in range(0, rows, step):
+        end = min(start + step, rows)
+        chunk = weight[start:end].float()
+        grouped = chunk.reshape(end - start, groups, 32)
+        max_val = grouped.abs().amax(dim=2, keepdim=True)
+        dequant_scale = max_val / 448.0
+        # Adding the mantissa mask rounds a positive FP32 scale up to a power of two.
+        scale_bits = (dequant_scale.view(torch.int32) + 0x007FFFFF) & 0x7F800000
+        rounded = scale_bits.view(torch.float32)
+        quant_scale = torch.where(rounded == 0, 0.0, 1.0 / rounded)
+        encoded = (grouped * quant_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        quantized[start:end] = encoded.reshape(end - start, cols)
+        scales[start:end] = (scale_bits >> 23).to(torch.uint8).reshape(end - start, groups)
+
+    return quantized, scales
+
+
 def weight_quant_2D(tensor: torch.Tensor, scheme_name: str):
     """Quantize a 2D tensor by scheme name."""
     if scheme_name == "W8A8":
@@ -203,6 +253,8 @@ def weight_quant_2D(tensor: torch.Tensor, scheme_name: str):
         quant_weight, scale_inv = fp8_block_weight_quant(tensor)
     elif scheme_name == "MXFP4":
         quant_weight, scale_inv = downcast_to_mxfp(tensor, torch.uint8, axis=1)
+    elif scheme_name == "MXFP8":
+        return mxfp8_weight_quant(tensor)
     elif scheme_name == "NVFP4":
         return nvfp4_weight_quant(tensor)
     else:
@@ -221,6 +273,30 @@ def weight_quant(tensor: torch.Tensor, scheme_name: str):
     else:
         raise ValueError(f"Unsupported tensor dimension: {tensor.dim()}")
 
+def _make_mxfp8_scheme() -> QuantizationScheme:
+    """Build the compressed-tensors >= 0.20 MXFP8 scheme for a pinned 0.13 install.
+
+    Weights are 8-bit E4M3 with uint8 E8M0 scales per 32 elements along K;
+    activations are dynamic group-32 (no activation scale tensor is stored).
+    """
+    def args(dynamic: bool) -> QuantizationArgs:
+        return QuantizationArgs(
+            num_bits=8,
+            type="float",
+            strategy="group",
+            group_size=32,
+            symmetric=True,
+            dynamic=dynamic,
+            # Pass torch dtypes: the fields are torch.dtype, not strings.
+            scale_dtype=torch.uint8,
+            zp_dtype=torch.uint8,
+        )
+
+    return QuantizationScheme(
+        targets=["Linear"], weights=args(False), input_activations=args(True),
+    )
+
+
 def validate_scheme(scheme: QuantizationScheme, *, engine: bool = False) -> tuple[str, QuantizationScheme]:
     """Validate a preset or scheme for data-free PTQ and return its name and normalized scheme.
 
@@ -232,6 +308,8 @@ def validate_scheme(scheme: QuantizationScheme, *, engine: bool = False) -> tupl
         scheme_name = scheme
         if scheme == "W8A8_BLOCK":
             scheme = preset_name_to_scheme("W8A8", [])
+        elif scheme == "MXFP8":
+            scheme = _make_mxfp8_scheme()
         else:
             scheme = preset_name_to_scheme(scheme, [])
     else:
@@ -281,6 +359,8 @@ def validate_scheme(scheme: QuantizationScheme, *, engine: bool = False) -> tupl
         scheme.format = "mxfp4-pack-quantized"
     elif scheme_name == "NVFP4":
         scheme.format = "nvfp4-pack-quantized"
+    elif scheme_name == "MXFP8":
+        scheme.format = "mxfp8-quantized"
 
     return scheme_name, scheme
 

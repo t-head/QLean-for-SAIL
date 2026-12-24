@@ -354,6 +354,56 @@ def test_execution_phase_declares_shapes_as_decoded():
     assert _RECORDED_PLANS[-1] == ("x.weight_packed", [2, 4], False)
 
 
+def test_mxfp8_alignment_gate_uses_group_of_32():
+    from qlean.modifiers_engine._runtime.region_router import compile_region_to_ops
+
+    region = {"name": "experts", "dst": "MXFP8"}
+    # 3D fused experts keep the fused key; K must be a multiple of the 32 group.
+    assert compile_region_to_ops("m.experts.w1", [4, 64, 64], region, {}) == [
+        ("quant", "m.experts.w1", "MXFP8", None)]
+    with pytest.raises(ValueError, match="divisible by 32"):
+        compile_region_to_ops("m.proj.weight", [64, 48], region, {})
+    # Packed sources are checked on the decoded K (stored K x 2).
+    region = {"name": "packed", "match": "*.weight_packed", "src": "mxfp4", "dst": "MXFP8"}
+    assert compile_region_to_ops("x.weight_packed", [128, 16], region, {}) == [
+        ("quant", "x.weight", "MXFP8", None)]
+    with pytest.raises(ValueError, match="divisible by 32"):
+        compile_region_to_ops("x.weight_packed", [128, 8], region, {})
+    assert compile_region_to_ops("x.weight", [128, 32], region, {},
+                                decoded_shape=True) == [
+        ("quant", "x.weight", "MXFP8", None)]
+    with pytest.raises(ValueError, match="divisible by 32"):
+        compile_region_to_ops("x.weight", [128, 48], region, {}, decoded_shape=True)
+
+
+def test_mxfp8_unpack_alignment_gate_uses_decoded_shape():
+    from qlean.modifiers_engine._runtime.region_router import compile_region_to_ops
+
+    region = {"name": "experts", "match": "x.down_proj", "src": "mxfp4",
+              "dst": "MXFP8", "expert_mode": "unpack"}
+    # Decoded K=48 is a multiple of 16 but not of the MXFP8 group.
+    with pytest.raises(ValueError, match="divisible by 32"):
+        compile_region_to_ops("x.down_proj", [2, 100, 24], region, {"hidden_size": 100})
+    ops = compile_region_to_ops("x.down_proj", [2, 100, 32], region, {"hidden_size": 100})
+    assert [(op[0], op[4], op[5]) for op in ops] == [("expert_quant", False, "MXFP8")] * 2
+
+    # Stored K (32) is not hidden but the decoded K (64) is, so transpose selects
+    # N=100 in both phases and rejects it.
+    for shape, decoded in (([2, 100, 32], False), ([2, 100, 64], True)):
+        with pytest.raises(ValueError, match="got K=100"):
+            compile_region_to_ops("x.down_proj", shape, region,
+                                  {"hidden_size": 64}, decoded_shape=decoded)
+
+    # Unfolding the executor's decoded K=64 again would produce K=128 == hidden,
+    # flip the transpose and incorrectly reject N=100.
+    cfg = {"hidden_size": 128}
+    planned = compile_region_to_ops("x.down_proj", [2, 100, 32], region, cfg)
+    executed = compile_region_to_ops("x.down_proj", [2, 100, 64], region, cfg,
+                                     decoded_shape=True)
+    assert planned == executed
+    assert all(op[4] is False for op in executed)
+
+
 @pytest.mark.parametrize("kind", ["copy", "cast", "quant", "expert_quant",
                                  "quant_pack_acext", "quant_int4_groupwise", "passthrough_quant"])
 def test_all_op_types_emit_predicted_keys(kind):

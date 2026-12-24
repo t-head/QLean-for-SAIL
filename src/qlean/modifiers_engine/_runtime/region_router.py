@@ -31,7 +31,7 @@ def param_name(name: str) -> str:
 
 
 SRC_KINDS = ("bf16", "fp8_block", "nvfp4", "int4", "mxfp4", "mxfp8")
-DST_KINDS = ("bf16", "W8A8", "MXFP4", "NVFP4", "FP8_DYNAMIC",
+DST_KINDS = ("bf16", "W8A8", "MXFP4", "MXFP8", "NVFP4", "FP8_DYNAMIC",
              "FP8_BLOCK", "acext_int4", "passthrough")
 PASSTHROUGH_SRCS = ("bf16", "fp8_block", "mxfp4", "mxfp8")
 WHEN_KINDS = ("always", "has_source_scale", "no_source_scale")
@@ -371,6 +371,10 @@ def _logical_shape(shape: list, region: dict, decoded_shape: bool = False) -> li
     return [*shape[:-1], shape[-1] * factor]
 
 
+# Grouped destinations: K must be a multiple of the group on the decoded shape.
+_DST_GROUP_SIZE = {"NVFP4": 16, "MXFP8": 32}
+
+
 def _scale_spec(out_base: str, cfg: dict):
     if out_base.endswith("weight_packed"):
         raise ValueError(
@@ -418,12 +422,12 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
         # The K gate and the transpose share one unfolded layout decision.
         logical = _logical_shape(shape, region, decoded_shape)
         transpose = _resolve_transpose(name, logical, region, cfg)
-        if dst == "NVFP4":
+        if dst in _DST_GROUP_SIZE:
             k = logical[2] if not transpose else logical[1]
-            if k % 16:
+            if k % _DST_GROUP_SIZE[dst]:
                 raise ValueError(
-                    f"region {region.get('name')!r}: dst=NVFP4 requires K divisible "
-                    f"by 16 after unpack/transpose, got K={k} for {name}"
+                    f"region {region.get('name')!r}: dst={dst} requires K divisible "
+                    f"by {_DST_GROUP_SIZE[dst]} after unpack/transpose, got K={k} for {name}"
                 )
         split_gate_up = region.get("split_gate_up", False)
         pn = param_name(name)
@@ -441,16 +445,17 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
                             transpose, dst, _scale_spec(out_base, cfg)))
         return ops
 
-    if dst == "NVFP4":
+    if dst in _DST_GROUP_SIZE:
+        group = _DST_GROUP_SIZE[dst]
         if len(shape) not in (2, 3):
             raise ValueError(
-                f"region {region.get('name')!r}: dst=NVFP4 requires 2D weights or "
+                f"region {region.get('name')!r}: dst={dst} requires 2D weights or "
                 f"3D fused experts, but {name} is {len(shape)}D (shape={list(shape)})"
             )
         k_logical = _logical_shape(shape, region, decoded_shape)[-1]
-        if k_logical % 16:
+        if k_logical % group:
             raise ValueError(
-                f"region {region.get('name')!r}: dst=NVFP4 requires K divisible by 16, "
+                f"region {region.get('name')!r}: dst={dst} requires K divisible by {group}, "
                 f"got K={k_logical} for {name}"
             )
     out_base = output_weight_name(name)
