@@ -124,7 +124,7 @@ def _resolve_stream(name: str, stream_map: Optional[dict]) -> Optional[int]:
 
 @dataclass
 class ShardRunSpec:
-    """Maps use first-match, case-sensitive full-name globs; '*' spans dots, 're:' is unsupported."""
+    """Maps use first-match, case-sensitive full-name globs; '*' spans dots, 're:' prefix uses re.match."""
 
     model_path: str
     save_path: str

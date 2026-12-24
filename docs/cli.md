@@ -21,6 +21,7 @@ qlean --model_name MODEL --model_path DIR --save_path DIR [options]
 | `--recipe` | Auto-select | Path to a custom Recipe YAML |
 | `--log-level` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 | `--verify` | follow Recipe | `off` / `bound`. Overrides `verify` in the Recipe; applies only to `GeneralQuantEngineModifier`. See [verification.md](verification.md). |
+| `--legacy-backend` | `legacy` | `legacy` / `engine`. With `engine`, a legacy recipe is translated into a `GeneralQuantEngineModifier` recipe and runs on the general quantization engine; the default keeps the legacy implementation. |
 
 ## Helper Commands
 

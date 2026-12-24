@@ -94,7 +94,7 @@ def run_engine(
     force_rerun: bool = False,
     verify_dir: Optional[str] = None,
 ) -> dict:
-    """Maps use first-match, case-sensitive full-name globs; '*' spans dots, 're:' is unsupported."""
+    """Maps use first-match, case-sensitive full-name globs; '*' spans dots, 're:' prefix uses re.match."""
     spec = ShardRunSpec(
         model_path=model_path,
         save_path=save_path,
