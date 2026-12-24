@@ -127,7 +127,15 @@ class QLeanCompressor(EventMixin, SingletonMixin):
         if not gptq_modifiers:
             pipeline = get_pipeline_from_modifiers(self.modifiers)
             pipeline(self.state.model, self.dataloader, other_args)
+
+            compat = self._quant_meta.get("legacy_compat")
+            if compat is not None:
+                from qlean.core.legacy_outputs import finalize_legacy_config
+                finalize_legacy_config(self.state.save_path, compat)
+
+            # Remove unsupported scale_dtype and zp_dtype fields from compressed-tensors config.
             remove_unsupported_fields(self.state.save_path)
+
             save_qlean_metadata(
                 save_path=self.state.save_path,
                 model_args=self._model_args,

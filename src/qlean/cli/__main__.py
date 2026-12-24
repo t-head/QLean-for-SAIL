@@ -344,6 +344,13 @@ def main():
              "omitted = follow recipe",
     )
 
+    options_group.add_argument(
+        "--legacy-backend",
+        choices=["legacy", "engine"],
+        default="legacy",
+        help="how a legacy recipe runs: legacy keeps the legacy implementation (default); engine explicitly enables the compatibility translation",
+    )
+
     calibration_group = parser.add_argument_group("Calibration Data (GPTQ)")
     calibration_group.add_argument(
         "--dataset_name", type=str, default=None, metavar="ID",

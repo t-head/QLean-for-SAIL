@@ -219,3 +219,48 @@ def test_fp8_based_caller_uses_source_map_and_respects_ignore(
     torch.testing.assert_close(saved[output_scale], torch.full((2, 1), 0.5, dtype=torch.float32))
     for key in keys[1:]:
         assert saved[key] is weights[key]
+
+
+def _translator_dst(regions, name):
+    """Return dst by the first ordered hit in regions; the fallback region means no quantization."""
+    from qlean.modifiers_engine._runtime.region_router import PreparedRegionMatcher
+
+    region, _ = PreparedRegionMatcher(regions).select(name, None)
+    if region is None or region["name"] == "fallback":
+        return None
+    return region.get("dst")
+
+
+@pytest.mark.parametrize("params, expected_scheme", [
+    ({"fp8_blockwise_layers": ["model.proj"], "fp8_channelwise_layers": ["model.proj"],
+      "mxfp4_layers": ["model.proj"]}, "FP8_BLOCK"),
+    ({"fp8_channelwise_layers": ["model.proj"], "mxfp4_layers": ["model.proj"]}, "FP8_DYNAMIC"),
+    ({"mxfp4_layers": ["model.proj"]}, "MXFP4"),
+    ({}, "MXFP4"),
+    ({"mxfp4_layers": ["model.other"]}, None),
+])
+def test_translator_routing_matches_legacy_layer_lists(params, expected_scheme):
+    """Shares the same table with test_legacy_layer_lists_select_scheme; the translator must give the same target."""
+    from qlean.core.legacy_rules import general_quant_rule
+
+    engine, _ = general_quant_rule({"scheme": "MXFP4", **params})
+    assert _translator_dst(engine["regions"], "model.proj.weight") == expected_scheme
+
+
+def test_translator_reports_mxfp4_layer_patterns():
+    """Layer lists keep only patterns and order; the source is no longer scanned per tensor to build the sglang/config lists."""
+    from qlean.core.legacy_rules import general_quant_rule
+
+    engine, details = general_quant_rule(
+        {"scheme": "MXFP4", "fp8_channelwise_layers": ["re:.*attn.*"],
+         "mxfp4_layers": ["re:.*mlp\\.experts.*"]})
+    assert details["rule"] == "general-bf16-mixed-mxfp4-v2"
+    assert details["layer_patterns"] == {
+        "fp8_channelwise_layers": ["re:.*attn.*"],
+        "mxfp4_layers": ["re:.*mlp\\.experts.*"],
+    }
+    assert details["output_contract"] == {"kind": "general"}
+    assert [r["name"] for r in engine["regions"]] == [
+        "legacy_experts", "legacy_norm", "legacy_channelwise", "legacy_mxfp4", "fallback"]
+    assert _translator_dst(engine["regions"], "model.b.attn.weight") == "FP8_DYNAMIC"
+    assert _translator_dst(engine["regions"], "model.a.mlp.experts.0.down_proj.weight") == "MXFP4"

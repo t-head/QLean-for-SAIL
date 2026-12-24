@@ -23,6 +23,7 @@ from qlean.modifiers_engine._runtime import (
 )
 from qlean.modifiers_engine._runtime.region_router import (
     normalize_regions,
+    PreparedRegionMatcher,
     validate_regions,
     validate_region_srcs,
     effective_src,
@@ -40,6 +41,20 @@ from qlean.modifiers_engine._runtime.source_inspect import inspect_source_region
 from qlean.modifiers_engine._runtime.verify import verify_op, write_verify_summary
 
 logger = logging.getLogger(__name__)
+
+
+def _active_dequant_regions(regions: list, source_stats: Optional[dict]) -> list:
+    """Hand only the regions that actually hit in the source to derive_dequant_map.
+
+    A conditional source region and the bf16 fallback region may share the same pattern
+    (with different providers); when only one of them hits in the source, keeping the
+    missing region out of the map avoids a false conflict. When the same pattern really
+    hits both, both are kept and derive_dequant_map raises as before.
+    """
+    if source_stats is None:
+        return regions
+    return [region for region in regions
+            if source_stats.get(region["name"], {}).get("count", 0) > 0]
 
 
 @ModifierFactory.register("GeneralQuantEngineModifier")
@@ -60,7 +75,8 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
         default="underscore",
         description="Output scale naming for all operators (quantization / identity / streaming): "
                     "underscore=x.weight → x.weight_scale (default); "
-                    "dot=x.weight → x.scale (module-level naming). Output weight keys normalize to "
+                    "dot=x.weight → x.scale (module-level naming); "
+                    "auto=follow the source scale naming (requires weight_map). Output weight keys normalize to "
                     "*.weight (weight_packed → weight)",
     )
     dequant_dtype: str = Field(
@@ -93,12 +109,12 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             raise ValueError(
                 f"Unknown verify: {self.verify!r}, allowed: 'off' | 'bound'"
             )
-        if self.scale_naming not in ("underscore", "dot"):
+        if self.scale_naming not in ("underscore", "dot", "auto"):
             raise ValueError(
                 f"Unknown scale_naming: {self.scale_naming!r}, "
-                f"allowed: 'underscore' | 'dot'"
+                f"allowed: 'underscore' | 'dot' | 'auto'"
             )
-        if any(r.get("dst") == "NVFP4" for r in self.regions) and self.scale_naming == "dot":
+        if any(r.get("dst") == "NVFP4" for r in self.regions) and self.scale_naming != "underscore":
             raise ValueError("dst: NVFP4 requires scale_naming=underscore")
         if self.scale_search not in ("absmax", "mse"):
             raise ValueError(
@@ -188,6 +204,7 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
         hidden = self.hidden_size or (
             config["text_config"]["hidden_size"] if "text_config" in config
             else config.get("hidden_size"))
+        matcher = PreparedRegionMatcher(self.regions)
         transform_cfg = {
             "_regions": self.regions,
             "hidden_size": hidden,
@@ -218,7 +235,8 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
             logger.info("[int4] scale_search=absmax (per-row absmax / 7)")
 
         # Dead-pattern checks also apply to unquantized sources.
-        inspect_source_regions(state.model.path, weight_map, self.regions)
+        source_stats = inspect_source_regions(state.model.path, weight_map, self.regions,
+                                              matcher=matcher)
 
         # Output dtype and names cannot distinguish identity copies from requantization.
         self._log_passthrough_regions()
@@ -234,16 +252,17 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
         else:
             logger.info("[verify] Disabled (verify=off); output and fingerprint unchanged byte-for-byte")
         process_tensor, expected_output_keys = make_hooks(
-            spec_plan_fn, on_plan=spec_on_plan, verify=verify_fn)
+            partial(spec_plan_fn, matcher=matcher), on_plan=spec_on_plan, verify=verify_fn)
         stats = run_engine(
             state.model.path, state.save_path, source_files, weight_map,
             process_tensor=process_tensor,
             expected_output_keys=expected_output_keys,
             transform_cfg=transform_cfg,
             filter_source_key=derive_filter_source_key(self.regions),
-            dequant_map=derive_dequant_map(self.regions),
+            dequant_map=derive_dequant_map(
+                _active_dequant_regions(self.regions, source_stats)),
             stream_map=derive_stream_map(self.regions),
-            lazy_input=spec_lazy_input,
+            lazy_input=partial(spec_lazy_input, matcher=matcher),
             num_gpus=self.num_gpus, resume=self.resume,
             force_rerun=self.force_rerun,
             verify_dir=verify_dir,
