@@ -111,3 +111,29 @@ def test_info_commands_need_no_model_and_do_not_quantize(
     auto_recipe = sys.modules.get("qlean.core.auto_recipe")
     if auto_recipe is not None:
         assert auto_recipe.files is original_files
+
+
+@pytest.mark.parametrize("backend", [None, "legacy", "engine"])
+def test_legacy_backend_reaches_model_arguments(monkeypatch, backend):
+    from qlean.cli import __main__ as cli
+    import qlean.entrypoints as entrypoints
+
+    received = []
+    monkeypatch.setattr(entrypoints, "post_train", lambda *args: received.append(args))
+    monkeypatch.setattr(cli, "setup_logging", lambda **kwargs: None)
+    argv = ["qlean", "--model_name", "Toy", "--model_path", "/source", "--save_path", "/out"]
+    if backend is not None:
+        argv.extend(["--legacy-backend", backend])
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+    assert received[0][0].legacy_backend == (backend or "legacy")
+
+
+def test_invalid_legacy_backend_fails_before_loading(monkeypatch):
+    from qlean.cli import __main__ as cli
+
+    monkeypatch.setattr(sys, "argv", ["qlean", "--legacy-backend", "automatic"])
+    monkeypatch.setattr(cli, "setup_logging", lambda **kwargs: pytest.fail("quantization must not be entered"))
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
