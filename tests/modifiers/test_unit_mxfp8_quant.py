@@ -21,7 +21,7 @@ def _reference_mxfp8(weight):
         for start in range(0, len(row), 32):
             group = row[start:start + 32]
             peak = max(abs(value) for value in group)
-            exponent = math.ceil(math.log2(peak / 448.0)) if peak else -127
+            exponent = max(-127, math.ceil(math.log2(peak / 448.0))) if peak else -127
             scales.append(exponent + 127)
             normalized = torch.tensor(
                 [value / 2 ** exponent for value in group], dtype=torch.float32)
@@ -98,6 +98,27 @@ def test_mxfp8_weight_quant_matches_scalar_reference(dtype_name):
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("peak, expected_code", [
+    (448.0 * 2.0 ** -127, 0x7E),
+    (2.0 ** -136, 0x01),
+], ids=["minimum-scale-maximum-payload", "minimum-e4m3-subnormal"])
+def test_mxfp8_weight_quant_preserves_values_at_minimum_e8m0(peak, expected_code):
+    import torch
+    from qlean.modifiers.utils import weight_quant_2D
+    from qlean.utils.bound_check import dequantize_mxfp8
+
+    weight = torch.zeros(1, 32)
+    weight[0, 0] = peak
+    codes, scales = weight_quant_2D(weight, "MXFP8")
+
+    assert scales.tolist() == [[0]]
+    assert codes.view(torch.uint8)[0, 0].item() == expected_code
+    assert codes.view(torch.uint8)[0, 1:].count_nonzero() == 0
+    reconstructed = dequantize_mxfp8(codes, scales)
+    torch.testing.assert_close(reconstructed, weight, rtol=0, atol=0)
+
+
+@pytest.mark.cpu
 def test_mxfp8_weight_quant_row_chunks_and_noncontiguous():
     import torch
     from qlean.modifiers import utils
@@ -139,5 +160,21 @@ def test_mxfp8_weight_quant_runs_on_cuda():
     assert quantized.dtype == torch.float8_e4m3fn
     assert quantized.shape == weight.shape
     assert scales.dtype == torch.uint8 and scales.shape == (4, 1)
+    reconstructed = upcast_from_mxfp(quantized, scales, torch.float32, axis=1)
+    torch.testing.assert_close(reconstructed, weight, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+def test_mxfp8_minimum_e8m0_roundtrip_on_cuda():
+    import torch
+    from qlean.modifiers.utils import weight_quant_2D
+    from qlean.utils.upcast_from_mxfp import upcast_from_mxfp
+
+    weight = torch.zeros(2, 32, device="cuda")
+    weight[0, 0] = 448.0 * 2.0 ** -127
+    weight[1, 0] = 2.0 ** -136
+    quantized, scales = weight_quant_2D(weight, "MXFP8")
+    assert scales.cpu().tolist() == [[0], [0]]
+
     reconstructed = upcast_from_mxfp(quantized, scales, torch.float32, axis=1)
     torch.testing.assert_close(reconstructed, weight, rtol=0, atol=0)

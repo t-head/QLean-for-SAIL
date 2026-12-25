@@ -439,9 +439,13 @@ def mxfp8_weight_quant(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
         max_val = grouped.abs().amax(dim=2, keepdim=True)
         dequant_scale = max_val / 448.0
         # Adding the mantissa mask rounds a positive FP32 scale up to a power of two.
+        # The bit trick rounds 2**-127 up to 2**-126, so handle the E8M0 floor
+        # explicitly in both the stored exponent and the reciprocal used to encode.
         scale_bits = (dequant_scale.view(torch.int32) + 0x007FFFFF) & 0x7F800000
-        rounded = scale_bits.view(torch.float32)
-        quant_scale = torch.where(rounded == 0, 0.0, 1.0 / rounded)
+        at_minimum = dequant_scale <= 2.0 ** -127
+        scale_bits = scale_bits.masked_fill(at_minimum, 0)
+        rounded = scale_bits.view(torch.float32).masked_fill(at_minimum, 2.0 ** -127)
+        quant_scale = rounded.reciprocal()
         encoded = (grouped * quant_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
         quantized[start:end] = encoded.reshape(end - start, cols)
         scales[start:end] = (scale_bits >> 23).to(torch.uint8).reshape(end - start, groups)

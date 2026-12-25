@@ -444,8 +444,22 @@ def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir,
         w_ref = op_input_view(op, weight)
         numel = w_ref.numel()
         if w_ref.dim() == 3 and quant_mode == "mxfp8":
-            # Fused experts: check each 2D slice with its own group scales.
+            # Fused experts: reject malformed outputs before slicing so extra
+            # experts and broadcast scales cannot escape verification.
             qw, qs = _produced_pair(op, produced)
+            if tuple(qw.shape) != tuple(w_ref.shape):
+                raise ValueError(
+                    f"MXFP8 weight shape {tuple(qw.shape)} does not match "
+                    f"reference shape {tuple(w_ref.shape)}"
+                )
+            expected_scale_shape = (
+                *w_ref.shape[:-1], math.ceil(w_ref.shape[-1] / MXFP4_GROUP_SIZE),
+            )
+            if tuple(qs.shape) != expected_scale_shape:
+                raise ValueError(
+                    f"MXFP8 scale shape {tuple(qs.shape)} does not match expected "
+                    f"{expected_scale_shape} for reference shape {tuple(w_ref.shape)}"
+                )
             parts = [_bound_check_chunked(w_ref[e], qw[e], qs[e], quant_mode, dequant_fn)
                      for e in range(w_ref.shape[0])]
             result = {

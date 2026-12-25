@@ -21,6 +21,7 @@ from typing import Dict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from safetensors.torch import load_file
 from tqdm import tqdm
+from qlean.utils.bound_check import _e8m0_to_float32
 torch.set_printoptions(edgeitems=4, linewidth=250)
 
 if not hasattr(torch, 'float8_e4m3fn'):
@@ -115,7 +116,7 @@ def dequantize_mxfp4(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     lookup_table = torch.tensor(vals + [-v for v in vals], dtype=torch.float32, device=device)
     fp32_tensor = torch.stack([lookup_table[evens], lookup_table[odds]], dim=-1).view(*batch_dims, N, K)
 
-    dq_scale = (scale.to(torch.int32) << 23).view(torch.float32)
+    dq_scale = _e8m0_to_float32(scale)
     padded_K = dq_scale.shape[-1] * 32
     padded_tensor = F.pad(fp32_tensor, (0, padded_K - K))
     padded_tensor = padded_tensor.view(*batch_dims, N, dq_scale.shape[-1], 32)

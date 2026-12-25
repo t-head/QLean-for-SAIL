@@ -420,6 +420,35 @@ def test_mxfp8_fused_experts_are_bound_checked(verify_case, damaged):
     assert case.ctx.stats == {"verify_rows": 1}
 
 
+@pytest.mark.parametrize(
+    "malformed", ["extra-weight-expert", "extra-scale-expert", "broadcast-scale"],
+)
+def test_mxfp8_fused_experts_reject_mismatched_output_shapes(verify_case, malformed):
+    import torch
+
+    case = verify_case
+    case.weight = torch.zeros(2, 2, 32, dtype=torch.float32)
+    case.weight[:, :, 0] = 448
+    raw = torch.zeros_like(case.weight).to(torch.float8_e4m3fn)
+    raw[:, :, 0] = 448
+    scale = torch.full((2, 2, 1), 127, dtype=torch.uint8)
+    if malformed == "extra-weight-expert":
+        raw = torch.cat((raw, raw[:1]), dim=0)
+    elif malformed == "extra-scale-expert":
+        scale = torch.cat((scale, scale[:1]), dim=0)
+    else:
+        scale = torch.full((1, 1, 1), 127, dtype=torch.uint8)
+    case.produced = [("x.weight", raw), ("x.weight_scale", scale)]
+
+    _emit(case, ("quant", "x.weight", "MXFP8"))
+
+    row, = _rows(case)
+    assert row["status"] == "error_ValueError"
+    assert row["violations"] == row["boundary"] == "-1"
+    assert "shape" in row["detail"]
+    assert case.ctx.stats == {"verify_rows": 1, "verify_errors": 1}
+
+
 def test_nvfp4_quant_is_bound_checked(verify_case):
     import torch
     from qlean.utils.nvfp4_quant import nvfp4_weight_quant

@@ -41,15 +41,16 @@ HALF_MAX_GAP = {
 # =============================================================================
 
 def _e8m0_to_float32(scale_uint8: torch.Tensor) -> torch.Tensor:
-    """Decode an E8M0 uint8 scale to a float32 power-of-2 scale (bit-level cast)."""
+    """Decode E8M0 bytes, including the 0x00 floor and 0xFF NaN sentinel."""
     if scale_uint8.dtype != torch.uint8:
         raise TypeError(
             f"_e8m0_to_float32 expects scale_uint8 dtype=torch.uint8, "
             f"got {scale_uint8.dtype}"
         )
-    # E8M0 → float32: reinterpret (uint8 << 23) as an IEEE754 float
     int32_bits = scale_uint8.to(torch.int32) << 23
-    return int32_bits.view(torch.float32)
+    decoded = int32_bits.view(torch.float32)
+    decoded = decoded.masked_fill(scale_uint8 == 0, 2.0 ** -127)
+    return decoded.masked_fill(scale_uint8 == 0xFF, float("nan"))
 
 
 def _create_fp8_e4m3_lookup(device='cpu'):
@@ -182,29 +183,43 @@ def dequantize_mxfp8(weight: torch.Tensor, scale: torch.Tensor,
                      group_size: int = 32) -> torch.Tensor:
     """Rebuild FP32 MXFP8 weights from E4M3 codes and uint8 E8M0 group scales.
 
-    The kernel pads K to a multiple of ``group_size``; pad with zeros before the
-    grouped multiply and crop back. An E8M0 byte of 0xFF decodes to +inf; callers
-    must treat a non-finite reconstruction as an error, not a pass.
+    Scales must have shape ``weight.shape[:-1] + (ceil(K/group_size),)``; implicit
+    broadcasting is not a supported MXFP8 layout. Finite products saturate like
+    the runtime kernel, while invalid payloads and scales remain non-finite.
     """
     if scale.dtype != torch.uint8:
         raise TypeError(
             f"dequantize_mxfp8 expects scale dtype=torch.uint8, got {scale.dtype}"
         )
+    if weight.dim() == 0:
+        raise ValueError("dequantize_mxfp8 expects a weight with a K dimension")
+    if group_size <= 0:
+        raise ValueError(f"dequantize_mxfp8 expects group_size > 0, got {group_size}")
+
     fp32 = weight.to(torch.float32)
-    dq_scale = _e8m0_to_float32(scale)
     *batch_dims, K = fp32.shape
-    n_groups = dq_scale.shape[-1]
-    padded_K = n_groups * group_size
-    if padded_K < K:
+    n_groups = math.ceil(K / group_size)
+    expected_scale_shape = (*fp32.shape[:-1], n_groups)
+    if tuple(scale.shape) != expected_scale_shape:
         raise ValueError(
-            f"dequantize_mxfp8: {n_groups} groups x {group_size} cover {padded_K} "
-            f"columns, fewer than K={K}"
+            f"dequantize_mxfp8 scale shape {tuple(scale.shape)} does not match "
+            f"expected {expected_scale_shape} for weight shape {tuple(weight.shape)} "
+            f"and group_size={group_size}"
         )
+
+    dq_scale = _e8m0_to_float32(scale)
+    padded_K = n_groups * group_size
     if padded_K != K:
         fp32 = F.pad(fp32, (0, padded_K - K))
     grouped = fp32.reshape(*batch_dims, n_groups, group_size)
-    out = (grouped * dq_scale.unsqueeze(-1)).reshape(*batch_dims, padded_K)
-    return out[..., :K]
+    expanded_scale = dq_scale.unsqueeze(-1)
+    out = grouped * expanded_scale
+    finite_product = torch.isfinite(grouped) & torch.isfinite(expanded_scale)
+    max_float = torch.finfo(torch.float32).max
+    out = torch.where(
+        finite_product, out.clamp(min=-max_float, max=max_float), out,
+    )
+    return out.reshape(*batch_dims, padded_K)[..., :K]
 
 
 # =============================================================================
@@ -351,7 +366,8 @@ def compute_group_scale_from_ref(w_ref: torch.Tensor, group_size: int = 32,
     if max_rep == 448.0:
         raw_scale = (group_max.float() / max_rep).contiguous()
         scale_bits = (raw_scale.view(torch.int32) + 0x007FFFFF) & 0x7F800000
-        scale = scale_bits.view(torch.float32).clamp_min(2.0 ** -127)
+        at_minimum = raw_scale <= 2.0 ** -127
+        scale = scale_bits.view(torch.float32).masked_fill(at_minimum, 2.0 ** -127)
     else:
         scale = torch.pow(2.0, torch.ceil(torch.log2(group_max / max_rep + 1e-15)))
     return scale
@@ -379,9 +395,18 @@ def _score_bound(error: torch.Tensor, bound: torch.Tensor,
     # `max(-1.0, NaN) == -1.0` fold. Use in-place `masked_fill_` (no bool-
     # indexed copy) for the hot skip_tail_stats path; take the compressed
     # view only for the quantile branch.
-    inv_mask = ~evaluable
-    ratio_full = error / bound.clamp(min=1e-15)
-    ratio_full.masked_fill_(inv_mask, float('-inf'))
+    positive_bound = bound > 0
+    safe_bound = torch.where(positive_bound, bound, torch.ones_like(bound))
+    ratio_full = error / safe_bound
+    zero_bound = bound == 0
+    ratio_full = torch.where(
+        zero_bound & (error == 0), torch.zeros_like(ratio_full), ratio_full,
+    )
+    ratio_full = torch.where(
+        (bound < 0) | (zero_bound & (error > 0)),
+        torch.full_like(ratio_full, float('inf')), ratio_full,
+    )
+    ratio_full.masked_fill_(~evaluable, float('-inf'))
     max_over_ratio = ratio_full.max().item()
     # All-masked chunk → -inf; normalize to the chunked-verifier sentinel.
     if max_over_ratio == float('-inf'):
