@@ -6,6 +6,7 @@
 import fnmatch
 import functools
 import logging
+import re
 from copy import deepcopy
 from typing import Callable, Optional, Sequence, Union
 
@@ -38,7 +39,7 @@ WHEN_KINDS = ("always", "has_source_scale", "no_source_scale")
 EXPERT_MODES = ("none", "unpack")
 REGION_FIELDS = frozenset({"name", "match", "when", "dst", "expert_mode",
                            "split_gate_up", "transpose", "src",
-                           "chunked", "chunk_rows"})
+                           "chunked", "chunk_rows", "optional"})
 # Fused MoE weights that lack a ".weight" suffix.
 _FUSED_EXPERT_PARAMS = frozenset({"gate_up_proj", "down_proj"})
 
@@ -102,11 +103,14 @@ def normalize_regions(regions: list) -> list:
 
 def _validate_match_pattern(pattern: str) -> None:
     if not isinstance(pattern, str) or not pattern:
-        raise ValueError(f"match pattern {pattern!r} must be a nonempty glob string")
+        raise ValueError(f"match pattern {pattern!r} must be a nonempty glob or 're:' regex string")
     if pattern.startswith("re:"):
-        raise ValueError(
-            f"match pattern {pattern!r}: regex 're:' syntax is not supported; use glob patterns"
-        )
+        try:
+            re.compile(pattern[3:])
+        except re.error as exc:
+            raise ValueError(
+                f"match pattern {pattern!r}: invalid regex in 're:' pattern: {exc}"
+            ) from exc
 
 
 def validate_regions(regions: list) -> None:
@@ -198,6 +202,12 @@ def validate_regions(regions: list) -> None:
                 f"allowed: 'auto' | true | false"
             )
 
+        optional = region.get("optional", False)
+        if not isinstance(optional, bool):
+            raise ValueError(
+                f"region {name!r}: optional must be bool, got {optional!r}"
+            )
+
         chunked = region.get("chunked", False)
         if not isinstance(chunked, bool):
             raise ValueError(
@@ -270,10 +280,11 @@ def is_passthrough(region: dict) -> bool:
     return region.get("dst") == "passthrough"
 
 
-def spec_lazy_input(name: str, shape: list, cfg: dict, weight_map=None) -> bool:
+def spec_lazy_input(name: str, shape: list, cfg: dict, weight_map=None, *,
+                    matcher=None) -> bool:
     if "." not in name:
         return False
-    region = match_region(name, shape, weight_map, cfg["_regions"])
+    region = match_region(name, shape, weight_map, cfg["_regions"], matcher=matcher)
     return region is not None and is_passthrough(region)
 
 
@@ -309,13 +320,20 @@ def _region_when_ok(name: str, weight_map: Optional[dict],
     return has if when == "has_source_scale" else not has
 
 
+def _match_single_pattern(name: str, pattern: str) -> bool:
+    if pattern.startswith("re:"):
+        # Legacy _match_name semantics: regex prefix match, not fullmatch/search.
+        return re.match(pattern[3:], name) is not None
+    return fnmatch.fnmatchcase(name, pattern)
+
+
 def _match_pattern(name: str, pattern: Union[str, list]) -> bool:
     patterns = pattern if isinstance(pattern, list) else [pattern]
     if not patterns:
         raise ValueError("match must be a nonempty list[str]")
     for item in patterns:
         _validate_match_pattern(item)
-    return any(fnmatch.fnmatchcase(name, item) for item in patterns)
+    return any(_match_single_pattern(name, item) for item in patterns)
 
 
 def region_patterns(region: dict) -> list:
@@ -328,8 +346,58 @@ def match_patterns(name: str, region: dict) -> list:
     return [p for p in region_patterns(region) if _match_pattern(name, p)]
 
 
+class PreparedRegionMatcher:
+    """Standalone matching snapshot; prepare it again after the configuration changes, it is never written into transform_cfg."""
+
+    def __init__(self, regions: list):
+        self.regions = deepcopy(regions)
+        self.patterns = []
+        self._exact = {}
+        self._globs = []
+        self._regexes = []
+        for ri, region in enumerate(self.regions):
+            patterns = tuple(region_patterns(region))
+            if not patterns:
+                raise ValueError(f"region {region.get('name')!r}: match must be a nonempty list[str]")
+            self.patterns.append(patterns)
+            for pi, pattern in enumerate(patterns):
+                try:
+                    _validate_match_pattern(pattern)
+                except ValueError as exc:
+                    raise ValueError(f"region {region.get('name')!r}: {exc}") from exc
+                if pattern.startswith("re:"):
+                    self._regexes.append((ri, pi, re.compile(pattern[3:])))
+                elif any(char in pattern for char in "*?["):
+                    self._globs.append((ri, pi, pattern))
+                else:
+                    self._exact.setdefault(pattern, []).append((ri, pi))
+
+    def match_positions(self, name: str) -> list:
+        hits = list(self._exact.get(name, ()))
+        hits.extend((ri, pi) for ri, pi, pattern in self._globs
+                    if fnmatch.fnmatchcase(name, pattern))
+        hits.extend((ri, pi) for ri, pi, regex in self._regexes
+                    if regex.match(name) is not None)
+        return sorted(hits)
+
+    def select(self, name: str, weight_map=None, *, matches=None):
+        if matches is None:
+            matches = self.match_positions(name)
+        previous = None
+        for ri, pi in matches:
+            if ri == previous:
+                continue
+            previous = ri
+            region = self.regions[ri]
+            if _region_when_ok(name, weight_map, region):
+                return region, self.patterns[ri][pi]
+        return None, None
+
+
 def match_region(name: str, shape: list,
-                 weight_map: Optional[dict], regions: list):
+                 weight_map: Optional[dict], regions: list, *, matcher=None):
+    if matcher is not None:
+        return matcher.select(name, weight_map)[0]
     for region in regions:
         if not _match_pattern(name, region.get("match", "*")):
             continue
@@ -371,22 +439,59 @@ def _logical_shape(shape: list, region: dict, decoded_shape: bool = False) -> li
     return [*shape[:-1], shape[-1] * factor]
 
 
-def _scale_spec(out_base: str, cfg: dict):
+def _scale_spec(out_base: str, cfg: dict, *, name=None, region=None,
+                weight_map=None):
     if out_base.endswith("weight_packed"):
         raise ValueError(
             f"_scale_spec received an unnormalized packed output key {out_base!r}; use"
             f" output_weight_name first to produce *.weight "
             f"and avoid unsupported weight_packed/weight_scale pairs"
         )
-    if cfg.get("scale_naming", "underscore") == "dot":
+    naming = cfg.get("scale_naming", "underscore")
+    if naming == "underscore":
+        return None
+    if naming == "dot":
         return output_scale_name(out_base, ".scale")
-    return None
+    if naming == "auto":
+        if name is None or region is None or weight_map is None:
+            raise ValueError(
+                "scale_naming='auto' requires source tensor name, region and weight_map"
+            )
+        src = effective_src(region)
+        if src == "bf16" or src not in SRC_KIND:
+            raise ValueError(
+                f"scale_naming='auto' requires a quantized source region, "
+                f"got src={src!r} for {name}"
+            )
+        scale_name = find_scale_name(name, weight_map, kind=SRC_KIND[src])
+        if scale_name is None:
+            raise ValueError(
+                f"scale_naming='auto' cannot find a source scale for {name} "
+                f"(src={src!r})"
+            )
+        old_output = (scale_name.replace("_scale_inv", "_scale")
+                      if scale_name.endswith("_scale_inv") else scale_name)
+        if old_output == name + "_scale":
+            return None
+        if old_output == name.removesuffix(".weight") + ".scale":
+            return output_scale_name(out_base, ".scale")
+        raise ValueError(
+            f"scale_naming='auto' cannot preserve the source scale naming for "
+            f"{name}: {scale_name!r}"
+        )
+    raise ValueError(
+        f"Unknown scale_naming: {naming!r}, allowed: 'underscore' | 'dot' | 'auto'"
+    )
 
 
 def compile_region_to_ops(name: str, shape: list, region: dict,
-                          cfg: dict, decoded_shape: bool = False) -> list:
+                          cfg: dict, decoded_shape: bool = False,
+                          weight_map=None) -> list:
     dst = region.get("dst")
     expert_mode = region.get("expert_mode", "none")
+
+    def scale(out_base):
+        return _scale_spec(out_base, cfg, name=name, region=region, weight_map=weight_map)
 
     if expert_mode == "unpack" and len(shape) != 3:
         raise ValueError(
@@ -412,7 +517,7 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
         out_base = output_weight_name(name)
         if src == "bf16":
             return [("copy", out_base)]
-        return [("passthrough_quant", out_base, src, _scale_spec(out_base, cfg))]
+        return [("passthrough_quant", out_base, src, scale(out_base))]
 
     if expert_mode == "unpack":
         # The K gate and the transpose share one unfolded layout decision.
@@ -434,11 +539,11 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
                 for role, proj in (("gate", "gate_proj"), ("up", "up_proj")):
                     out_base = f"{mname}.{i}.{proj}.weight"
                     ops.append(("expert_quant", out_base, i, role,
-                                transpose, dst, _scale_spec(out_base, cfg)))
+                                transpose, dst, scale(out_base)))
             else:
                 out_base = f"{mname}.{i}.{pn}.weight"
                 ops.append(("expert_quant", out_base, i, "full",
-                            transpose, dst, _scale_spec(out_base, cfg)))
+                            transpose, dst, scale(out_base)))
         return ops
 
     if dst == "NVFP4":
@@ -455,22 +560,23 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
             )
     out_base = output_weight_name(name)
     if dst == "acext_int4":
-        return [("quant_pack_acext", out_base, _scale_spec(out_base, cfg))]
-    return [("quant", out_base, dst, _scale_spec(out_base, cfg))]
+        return [("quant_pack_acext", out_base, scale(out_base))]
+    return [("quant", out_base, dst, scale(out_base))]
 
 
 def spec_plan_fn(name: str, shape: list, cfg: dict, weight_map=None,
-                 decoded_shape: bool = False) -> Plan:
+                 decoded_shape: bool = False, *, matcher=None) -> Plan:
     if "." not in name:
         return Plan([("copy", name)], tag="TOP")
 
     meta = {"module_name": module_name(name)}
 
-    region = match_region(name, shape, weight_map, cfg["_regions"])
+    region = match_region(name, shape, weight_map, cfg["_regions"], matcher=matcher)
     if region is None:
         return Plan([("copy", name)], tag="COPY", meta=meta)
 
-    ops = compile_region_to_ops(name, shape, region, cfg, decoded_shape)
+    ops = compile_region_to_ops(name, shape, region, cfg, decoded_shape,
+                                weight_map=weight_map)
     if is_passthrough(region) and effective_src(region) != "bf16" and weight_map is not None:
         if find_scale_name(name, weight_map, kind=SRC_KIND[effective_src(region)]) is None:
             raise ValueError(
@@ -586,6 +692,9 @@ def report_region_hits(regions: list, stats: dict) -> None:
             continue
         logger.info(f"[region hits] {rname}: {count}")
         if count == 0:
+            if region.get("optional", False):
+                logger.info(f"[region hits] {rname}: 0 (optional region; allowed)")
+                continue
             zero.append(rname)
     if zero:
         raise ValueError(

@@ -1,3 +1,31 @@
 quant_stage:
-  quant_modifiers:
-    dpskV4mix2Mxfp4Fp8ChannelModifier: {}
+  quantization_modifiers:
+    GeneralQuantEngineModifier:
+      num_gpus: 0
+      resume: true
+      force_rerun: false
+
+      config_writer: compressed_tensors
+      primary_scheme: MXFP4
+      sglang_wa: auto
+      dequant_block_size: 128
+      scale_naming: dot
+
+      regions:
+        - name: ignore
+          match: "*norm.*"
+
+        - name: experts
+          match: "*.ffn.experts.*.weight"
+          src: MXFP4
+          when: has_source_scale
+          dst: passthrough
+
+        - name: dense
+          match: "*.weight"
+          src: FP8_Block
+          when: has_source_scale
+          dst: FP8_DYNAMIC
+
+        - name: fallback
+          match: "*"

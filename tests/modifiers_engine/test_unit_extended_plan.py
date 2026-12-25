@@ -217,6 +217,7 @@ def test_nvfp4_3d_fused_quant_matches_per_expert_2d():
 
 @pytest.mark.parametrize("overrides, match", [
     ({"scale_naming": "dot"}, "scale_naming=underscore"),
+    ({"scale_naming": "auto"}, "scale_naming=underscore"),
     ({"sglang_wa": True}, "sglang_wa is not supported with NVFP4"),
 ])
 def test_nvfp4_region_rejects_incompatible_settings(overrides, match):

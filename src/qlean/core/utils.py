@@ -12,6 +12,7 @@ from typing import List, Tuple
 from safetensors import safe_open
 from importlib.resources import files
 from pathlib import Path
+from copy import deepcopy
 
 from qlean.args import ModelArguments
 from qlean.configs import load_env_rules
@@ -423,6 +424,48 @@ def _reject_gptq_recipe_without_gptq_output(modifiers, model_args, recipe) -> No
         )
 
 
+def _prepare_compat_recipe(recipe_dict, model_args, *, route=None, original=None):
+    """Translate first, then inject verify; only the compatibility path adds metadata."""
+    backend = getattr(model_args, "legacy_backend", "legacy")
+    if backend not in ("legacy", "engine"):
+        raise ValueError(f"invalid legacy_backend: {backend!r}")
+    details = None
+    if backend == "engine":
+        from qlean.core.legacy_compat import translate_legacy_recipe
+
+        recipe_dict, details = translate_legacy_recipe(
+            recipe_dict, getattr(model_args, "model_path", None), route=route,
+        )
+        if details is not None:
+            source = Path(model_args.model_path).resolve()
+            target = Path(model_args.save_path).resolve()
+            if source == target or source in target.parents or target in source.parents:
+                raise ValueError("the legacy compatibility path requires the source model and the output directory not to contain each other")
+            if target.exists() and any(target.iterdir()) and not (target / ".qlean_engine_fingerprint.json").is_file():
+                raise ValueError("the output directory is not empty and has no engine fingerprint; use a separate directory, legacy artifacts cannot be resumed")
+            details["entry"] = "automatic" if route is not None else "explicit"
+            details["cli_overrides"] = {}
+            if original is not None:
+                details["original_recipe"] = deepcopy(original)
+            if route is not None and SCHEME_MAP.get(route[1]) is not None:
+                sources = details["parameter_sources"]
+                if "generalDay0Modifier" in sources:
+                    sources = sources["generalDay0Modifier"]
+                elif "fp8BasedDay0Modifier" in sources:
+                    sources = sources["fp8BasedDay0Modifier"]
+                elif "nvfp4BasedMxfp4Day0Modifier" in sources:
+                    sources = sources["nvfp4BasedMxfp4Day0Modifier"]
+                sources["scheme"] = "cli_output_format"
+                details["cli_overrides"]["output_format"] = route[1]
+    _try_inject_verify(recipe_dict, model_args)
+    if details is None:
+        return recipe_dict, {}
+    if model_args.verify is not None:
+        details["cli_overrides"]["verify"] = model_args.verify
+    details["effective_recipe"] = deepcopy(recipe_dict)
+    return recipe_dict, {"legacy_compat": details}
+
+
 def get_modifiers_from_recipe(
     name: str, model_args: ModelArguments
 ) -> Tuple[List["Modifier"], dict]:
@@ -430,6 +473,9 @@ def get_modifiers_from_recipe(
     # routing); None is a no-op for the GPTQ format validation.
     validate_gptq_output_format(getattr(model_args, "output_format", None))
     from qlean.modifiers import ModifierFactory
+
+    if getattr(model_args, "legacy_backend", "legacy") not in ("legacy", "engine"):
+        raise ValueError(f"invalid legacy_backend: {model_args.legacy_backend!r}")
 
     if name != "day0":
         recipe = model_args.recipe
@@ -442,10 +488,10 @@ def get_modifiers_from_recipe(
         if not isinstance(recipe_dict, dict):
             raise ValueError(f"Cannot parse recipe {recipe}")
 
+        recipe_dict, compat_meta = _prepare_compat_recipe(recipe_dict, model_args)
         if not ModifierFactory._loaded:
             ModifierFactory.load_from_package()
-        
-        _try_inject_verify(recipe_dict, model_args)
+
         modifiers = get_modifiers_from_dict(recipe_dict)
         _reject_gptq_recipe_without_gptq_output(modifiers, model_args, recipe)
         meta = {
@@ -455,6 +501,7 @@ def get_modifiers_from_recipe(
             "recipe_content": recipe_dict,
             "modifier_names": [type(m).__name__ for m in modifiers],
             "scheme": None,
+            **compat_meta,
         }
         return modifiers, meta
     else:
@@ -473,10 +520,10 @@ def get_modifiers_from_recipe(
             if not isinstance(recipe_dict, dict):
                 raise ValueError(f"Cannot parse recipe {recipe}")
 
+            recipe_dict, compat_meta = _prepare_compat_recipe(recipe_dict, model_args)
             if not ModifierFactory._loaded:
                 ModifierFactory.load_from_package()
-            
-            _try_inject_verify(recipe_dict, model_args)
+
             modifiers = get_modifiers_from_dict(recipe_dict)
             _reject_gptq_recipe_without_gptq_output(modifiers, model_args, recipe)
             meta = {
@@ -486,6 +533,7 @@ def get_modifiers_from_recipe(
                 "recipe_content": recipe_dict,
                 "modifier_names": [type(m).__name__ for m in modifiers],
                 "scheme": None,
+                **compat_meta,
             }
             return modifiers, meta
 
@@ -546,6 +594,7 @@ def get_modifiers_from_recipe(
         if not isinstance(recipe_dict, dict):
             raise ValueError(f"Cannot parse recipe {recipe}")
 
+        original_recipe = deepcopy(recipe_dict)
         gptq_preset = apply_gptq_output_format(recipe_dict, output_format)
         # Apply the scheme override
         scheme_value = gptq_preset or SCHEME_MAP.get(output_format)
@@ -560,11 +609,15 @@ def get_modifiers_from_recipe(
         if output_format == "BF16":
             _retarget_recipe_to_bf16(recipe_dict, input_format, recipe)
 
+        recipe_dict, compat_meta = _prepare_compat_recipe(
+            recipe_dict, model_args, route=route_key, original=original_recipe,
+        )
         if not ModifierFactory._loaded:
             ModifierFactory.load_from_package()
 
-        _try_inject_verify(recipe_dict, model_args)
-        if route_key in MODIFIER_REPLACEMENT:
+        if compat_meta:
+            modifiers = get_modifiers_from_dict(recipe_dict)
+        elif route_key in MODIFIER_REPLACEMENT:
             # In the public route table: replace generalDay0Modifier
             modifiers = get_modifiers_from_dict_day0(input_format, output_format, recipe_dict)
         else:
@@ -582,6 +635,7 @@ def get_modifiers_from_recipe(
             "recipe_content": recipe_dict,
             "modifier_names": [type(m).__name__ for m in modifiers],
             "scheme": scheme_value,
+            **compat_meta,
         }
         return modifiers, meta
 
@@ -681,6 +735,7 @@ def save_qlean_metadata(
     recipe_content: dict,
     modifier_names: List[str],
     scheme: str | None = None,
+    legacy_compat: dict | None = None,
 ):
     """Write qlean_config.json, the reproducibility metadata, into the output directory."""
     import datetime
@@ -698,6 +753,9 @@ def save_qlean_metadata(
         "scheme": scheme,
         "cli_args": sys.argv[1:],
     }
+
+    if legacy_compat is not None:
+        metadata["legacy_compat"] = legacy_compat
 
     output_file = os.path.join(save_path, "qlean_config.json")
     with open(output_file, "w", encoding="utf-8") as f:

@@ -16,8 +16,7 @@ from qlean.modifiers_engine._runtime.region_router import (
     SRC_KIND,
     effective_src,
     is_passthrough,
-    match_patterns,
-    match_region,
+    PreparedRegionMatcher,
     region_patterns,
 )
 
@@ -68,7 +67,12 @@ def _is_scale_key(name: str) -> bool:
 
 
 def inspect_source_regions(model_path: str, weight_map: dict,
-                           regions: list) -> dict:
+                           regions: list, *, matcher=None) -> dict:
+    if matcher is None:
+        matcher = PreparedRegionMatcher(regions)
+    elif matcher.regions != regions:
+        raise ValueError("the source inspect matching snapshot does not match regions; prepare it again")
+    regions = matcher.regions
     stats = {}
     problems = []
     # Raw hits ignore routing order and when; attributed hits count the winning pattern.
@@ -102,22 +106,16 @@ def inspect_source_regions(model_path: str, weight_map: dict,
         if info is None:
             problems.append(f"{key}: not found in shard {file_name}'s header")
             continue
-        shape = info.get("shape", [])
+        hits = matcher.match_positions(key)
+        for ri, pi in hits:
+            raw[(regions[ri]["name"], matcher.patterns[ri][pi])] += 1
 
-        hits = {}
-        for r in regions:
-            patterns = match_patterns(key, r)
-            if patterns:
-                hits[r["name"]] = patterns
-                for p in patterns:
-                    raw[(r["name"], p)] += 1
-
-        region = match_region(key, shape, weight_map, regions)
+        region, pattern = matcher.select(key, weight_map, matches=hits)
         src = effective_src(region) if region is not None else "bf16"
         dst = region.get("dst") if region is not None else None
         rname = region["name"] if region is not None else "(no region matched)"
         if region is not None:
-            attributed[(rname, hits[rname][0])] += 1
+            attributed[(rname, pattern)] += 1
 
         st = stats.setdefault(
             rname, {"src": src, "dst": dst, "count": 0, "dtypes": Counter(),
@@ -176,8 +174,15 @@ def inspect_source_regions(model_path: str, weight_map: dict,
     # Use raw hits to detect dead patterns without rejecting valid overlapping patterns.
     for region in regions:
         rname = region["name"]
+        optional = region.get("optional", False)
         for p in region_patterns(region):
             if raw[(rname, p)] == 0:
+                if optional:
+                    logger.info(
+                        f"[source inspect] optional region={rname} pattern={p!r} "
+                        f"matches no tensor names (allowed)"
+                    )
+                    continue
                 problems.append(
                     f"region {rname!r} pattern {p!r} matches no tensor names"
                     f" (region.match matches full tensor names, not module names; "

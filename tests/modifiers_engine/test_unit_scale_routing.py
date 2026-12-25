@@ -150,6 +150,46 @@ def test_duplicate_pattern_stream_mapping(second_chunk_rows):
         assert region_router.derive_stream_map(regions) == {"*.weight": 2, "x.weight": 2}
 
 
+@pytest.mark.parametrize("scale_key, expected_scale", [
+    ("x.weight_scale_inv", None),
+    ("x.weight_scale", None),
+    ("x.scale", "x.scale"),
+])
+def test_auto_scale_naming_follows_fp8_source_scale(scale_key, expected_scale):
+    from qlean.modifiers_engine._runtime.region_router import spec_plan_fn
+
+    cfg = {"scale_naming": "auto", "_regions": [
+        {"name": "fp8", "match": "*.weight", "src": "fp8_block", "dst": "W8A8"},
+        {"name": "fallback", "match": "*"},
+    ]}
+    weight_map = {"x.weight": "a.safetensors", scale_key: "a.safetensors"}
+    result = spec_plan_fn("x.weight", [2, 4], cfg, weight_map)
+    assert result.ops == [("quant", "x.weight", "W8A8", expected_scale)]
+
+
+def test_auto_scale_naming_requires_context_and_known_source():
+    from qlean.modifiers_engine._runtime.region_router import spec_plan_fn
+
+    regions = [{"name": "fp8", "match": "*.weight", "src": "fp8_block", "dst": "W8A8"},
+               {"name": "fallback", "match": "*"}]
+    cfg = {"scale_naming": "auto", "_regions": regions}
+    with pytest.raises(ValueError, match="requires source tensor name"):
+        spec_plan_fn("x.weight", [2, 4], cfg)
+    with pytest.raises(ValueError, match="cannot find a source scale"):
+        spec_plan_fn("x.weight", [2, 4], cfg, {"x.weight": "a.safetensors"})
+    bf16_cfg = {"scale_naming": "auto", "_regions": [
+        {"name": "w", "match": "*.weight", "dst": "W8A8"},
+        {"name": "fallback", "match": "*"}]}
+    with pytest.raises(ValueError, match="quantized source region"):
+        spec_plan_fn("x.weight", [2, 4], bf16_cfg, {"x.weight": "a.safetensors"})
+    with pytest.raises(ValueError, match="cannot preserve"):
+        spec_plan_fn("x.weight", [2, 4], cfg,
+                     {"x.weight": "a.safetensors",
+                      "x.weight.weight_scale_inv": "a.safetensors"})
+    with pytest.raises(ValueError, match="Unknown scale_naming"):
+        spec_plan_fn("x.weight", [2, 4], {"scale_naming": "weird", "_regions": regions})
+
+
 @pytest.mark.parametrize("src", ["fp8_block", "mxfp4", "mxfp8"])
 def test_passthrough_requires_source_scale_in_plan(src):
     from qlean.modifiers_engine._runtime.region_router import spec_plan_fn
