@@ -7,6 +7,7 @@ import os
 import csv
 import json
 import logging
+import math
 
 import torch
 
@@ -19,6 +20,7 @@ from qlean.utils.bound_check import (
     dequantize_mxfp4,
     unpack_int4_acext,
 )
+from qlean.modifiers_engine._runtime.context import LazyWeight
 from qlean.modifiers_engine._runtime.plan import (
     op_output_names, op_scheme, op_input_view,
 )
@@ -174,6 +176,43 @@ def _bound_check_chunked(w_ref, qw, qs, quant_mode: str, dequant_fn) -> dict:
     }
 
 
+def _fp8_mse_scale_state(w_ref, qw, qs):
+    rows, cols = w_ref.shape
+    if tuple(qw.shape) != (rows, cols):
+        raise ValueError(
+            f"FP8 weight shape {tuple(qw.shape)} does not match reference {(rows, cols)}"
+        )
+    if tuple(qs.shape) != (rows, 1):
+        raise ValueError(
+            f"FP8 per-row scale shape {tuple(qs.shape)} does not match expected {(rows, 1)}"
+        )
+    step = max(1, VERIFY_CHUNK_ELEMS // max(1, cols))
+    eps = torch.finfo(torch.float32).eps
+    all_finite = True
+    all_positive = True
+    matches_absmax = True
+    nonpositive = 0
+    for start in range(0, rows, step):
+        end = min(start + step, rows)
+        ref = w_ref[start:end].float()
+        expected_scale = torch.clamp(
+            ref.abs().max(dim=1, keepdim=True)[0] / 448.0, min=eps,
+        )
+        qs_chunk = qs[start:end].float()
+        qw_chunk = qw[start:end].float()
+        if not (torch.isfinite(qs_chunk).all() and torch.isfinite(qw_chunk).all()):
+            all_finite = False
+            break
+        nonpositive += int((qs_chunk <= 0).sum().item())
+        all_positive = all_positive and nonpositive == 0
+        if not torch.equal(qs_chunk, expected_scale):
+            matches_absmax = False
+        del ref, expected_scale, qs_chunk, qw_chunk
+    if not all_finite:
+        return False, False, False, 0
+    return True, all_positive, matches_absmax, nonpositive
+
+
 def _bound_check_nvfp4_chunked(w_ref, packed, local_scale, global_scale,
                                group_size: int = NVFP4_GROUP_SIZE) -> dict:
     rows, cols = w_ref.shape
@@ -207,7 +246,8 @@ def _bound_check_nvfp4_chunked(w_ref, packed, local_scale, global_scale,
     }
 
 
-def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir) -> None:
+def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir,
+              search=None) -> None:
     # Emit one row per verifiable op, including skips and errors, for resume accounting.
     kind = op[0]
 
@@ -228,6 +268,18 @@ def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir) -> None:
         ])
         handle.flush()    # Limit redo work after a crash.
         ctx.bump("verify_rows")
+
+    if isinstance(weight, LazyWeight):
+        entry = SCHEME_TABLE.get(scheme)
+        quant_mode = entry[0] if entry is not None else ""
+        _log_once(
+            ("streamed", file_name, scheme),
+            f"[verify] {scheme!r} streamed chunk path is skipped and recorded in sidecar; "
+            f"shard={file_name}, first: {name} -> {out_name}",
+            logging.WARNING,
+        )
+        emit("skipped_streamed", quant_mode, math.prod(weight.shape))
+        return
 
     if scheme == "acext_int4":
         # Carriers: quant_pack_acext (2D/3D) and expert_quant (per-expert 2D slice).
@@ -392,7 +444,27 @@ def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir) -> None:
             status = f"skipped_{w_ref.dim()}d"
         else:
             qw, qs = _produced_pair(op, produced)
-            result = _bound_check_chunked(w_ref, qw, qs, quant_mode, dequant_fn)
+            cfg = search if search is not None else ctx.transform_cfg
+            if quant_mode == "fp8" and cfg.get("scale_search") == "mse":
+                finite, positive, matches_absmax, nonpositive = _fp8_mse_scale_state(
+                    w_ref, qw, qs)
+                if finite and positive and not matches_absmax:
+                    _log_once(
+                        ("fp8_path", file_name, "non_absmax"),
+                        f"[verify] FP8_DYNAMIC non-absmax (mse) skipped; shard={file_name}, "
+                        f"first: {name} -> {out_name}",
+                        logging.WARNING,
+                    )
+                    status = "skipped_fp8_nonabsmax"
+                else:
+                    result = _bound_check_chunked(w_ref, qw, qs, quant_mode, dequant_fn)
+                    if finite:
+                        # Quantizers only emit positive scales; finite nonpositive ones are invalid.
+                        result["violations"] += nonpositive
+                        if nonpositive:
+                            detail = f"nonpositive_scales={nonpositive}"
+            else:
+                result = _bound_check_chunked(w_ref, qw, qs, quant_mode, dequant_fn)
     except Exception as exc:
         if isinstance(exc, _OOM_ERRORS) and torch.cuda.is_available():
             # Return cached segments so verification OOM does not burden quantization.
@@ -416,7 +488,7 @@ def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir) -> None:
     violations = result["violations"]
     nonfinite = result["nonfinite"]
     if nonfinite > 0:
-        detail = f"nonfinite={nonfinite}"
+        detail = f"{detail},nonfinite={nonfinite}" if detail else f"nonfinite={nonfinite}"
     if violations > 0:
         _log_once(
             ("violation", file_name, scheme),

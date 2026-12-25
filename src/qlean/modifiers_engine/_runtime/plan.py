@@ -217,8 +217,8 @@ def _int4_channel_weight_quant_for_cfg(
         divisor_step = cfg["mse_divisor_step"]
     except KeyError as exc:
         raise ValueError(
-            "scale_search='mse' requires transform_cfg fields "
-            "mse_divisor_min, mse_divisor_max, mse_divisor_step"
+            "scale_search='mse' requires mse_divisor_min, mse_divisor_max, "
+            "mse_divisor_step"
         ) from exc
     return _int4_channel_weight_quant_mse(
         tensor, divisor_min, divisor_max, divisor_step
@@ -303,6 +303,13 @@ def op_input_view(op: tuple, weight: torch.Tensor) -> torch.Tensor:
 _CAST_DTYPE_MAP = {"bf16": torch.bfloat16, "fp32": torch.float32}
 
 
+def _weight_quant_for_cfg(weight: torch.Tensor, scheme: str, cfg: dict | None):
+    """Preserve the legacy call unless scale search is explicitly configured."""
+    if cfg is not None and "scale_search" in cfg:
+        return weight_quant(weight, scheme, cfg)
+    return weight_quant(weight, scheme)
+
+
 def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
                src_name: Optional[str] = None) -> list:
     kind = op[0]
@@ -382,7 +389,7 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
                 f"quant received {weight.dim()}D (shape={list(weight.shape)}); "
                 f"passing unchanged to weight_quant"
             )
-        outs = weight_quant(op_input_view(op, weight), scheme)
+        outs = _weight_quant_for_cfg(op_input_view(op, weight), scheme, cfg)
         if scheme == "NVFP4":
             outs = (*outs, _nvfp4_input_global_scale(weight.device))
         names = op_output_names(op)
@@ -426,7 +433,7 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
             int8_w, scale = _int4_channel_weight_quant_for_cfg(cur, cfg)
             qw, qs = _pack_int4_acext(int8_w), scale
             return [(out_base, qw), (_quant_scale_name(op), qs)]
-        outs = weight_quant(cur, scheme)
+        outs = _weight_quant_for_cfg(cur, scheme, cfg)
         if scheme == "NVFP4":
             outs = (*outs, _nvfp4_input_global_scale(cur.device))
         names = op_output_names(op)
@@ -485,6 +492,9 @@ def make_hooks(plan_fn: Callable, *, on_plan: Optional[Callable] = None,
 
     accepts_weight_map = _plan_accepts_weight_map(plan_fn)
     accepts_decoded_shape = _plan_accepts_param(plan_fn, "decoded_shape")
+    verify_accepts_search = (
+        verify is not None and _plan_accepts_param(verify, "search")
+    )
 
     return (
         partial(
@@ -494,6 +504,7 @@ def make_hooks(plan_fn: Callable, *, on_plan: Optional[Callable] = None,
             accepts_weight_map=accepts_weight_map,
             accepts_decoded_shape=accepts_decoded_shape,
             verify_fn=verify,
+            verify_accepts_search=verify_accepts_search,
         ),
         partial(
             _generic_expected_output_keys,
@@ -503,9 +514,16 @@ def make_hooks(plan_fn: Callable, *, on_plan: Optional[Callable] = None,
     )
 
 
+def _plan_op_cfg(plan: Plan, ctx) -> dict:
+    """Per-plan quant cfg from ``Plan.meta['search']``; else ``transform_cfg``."""
+    search = (plan.meta or {}).get("search")
+    return ctx.transform_cfg if search is None else search
+
+
 def _generic_process_tensor(
     ctx, file_name, name, weight, *, plan_fn, on_plan, accepts_weight_map: bool,
     accepts_decoded_shape: bool = False, verify_fn=None,
+    verify_accepts_search: bool = False,
 ):
     kwargs = {"weight_map": ctx.weight_map} if accepts_weight_map else {}
     if accepts_decoded_shape:
@@ -517,15 +535,30 @@ def _generic_process_tensor(
         if len(plan.ops) == 1 and plan.ops[0][0] in ("copy", "passthrough_quant"):
             weight = ctx.get_tensor_cpu(name)
         else:
-            return _stream_row_wise_quant(ctx, name, weight, plan)
+            produced = _stream_row_wise_quant(ctx, name, weight, plan)
+            if verify_fn is not None:
+                try:
+                    if verify_accepts_search:
+                        verify_fn(plan.ops[0], weight, produced, ctx, file_name, name,
+                                  search=(plan.meta or {}).get("search"))
+                    else:
+                        verify_fn(plan.ops[0], weight, produced, ctx, file_name, name)
+                except Exception:
+                    logger.exception("[verify] verify_fn failed; skipping verification")
+            return produced
+    op_cfg = _plan_op_cfg(plan, ctx)
     out = []
     for op in plan.ops:
-        produced = execute_op(op, weight, ctx.transform_cfg, ctx,
+        produced = execute_op(op, weight, op_cfg, ctx,
                               src_name=name)
         if verify_fn is not None:
             # Verification must not mutate outputs or abort quantization, even on sidecar I/O failure.
             try:
-                verify_fn(op, weight, produced, ctx, file_name, name)
+                if verify_accepts_search:
+                    verify_fn(op, weight, produced, ctx, file_name, name,
+                              search=(plan.meta or {}).get("search"))
+                else:
+                    verify_fn(op, weight, produced, ctx, file_name, name)
             except Exception:
                 logger.exception("[verify] verify_fn failed; skipping verification")
         out.extend(produced)
@@ -586,13 +619,14 @@ def _stream_row_wise_quant(ctx, name, weight: LazyWeight, plan: Plan) -> list:
     out_buf = None
     scale_buf = None
     chunk_rows = weight.chunk_rows
+    op_cfg = _plan_op_cfg(plan, ctx)
     for a in range(0, M, chunk_rows):
         b = min(a + chunk_rows, M)
         w = ctx.get_slice(name, a, b)
         # Do not cast source scales to float: the MX kernel consumes raw e8m0 bytes.
         s = ctx.get_slice(src_scale, a, b)
         wf = dequantize_mxfp8(w, s, target_dtype=target_dtype)
-        qw, qs = weight_quant(wf, scheme)
+        qw, qs = _weight_quant_for_cfg(wf, scheme, op_cfg)
         if out_buf is None:
             # Keep only the full CPU output and one chunk's intermediates in memory.
             out_buf = torch.empty(M, qw.shape[1], dtype=qw.dtype)

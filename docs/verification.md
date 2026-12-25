@@ -55,7 +55,7 @@ The run ends with a verdict:
 | `error` | Verification itself failed (OOM, shape mismatch, …) | Fix the cause — the row carries no verdict on the quantization |
 | `skipped` | Not verified (see coverage above) | Confirm it matches expectations |
 
-`<shard>.csv` carries the specific reason in `status` (`skipped_scheme`, `skipped_int4_nonabsmax`, `skipped_3d`, `error_<Exception>`); the four names above are the aggregation used in `verify_summary.csv`.
+`<shard>.csv` carries the specific reason in `status` (`skipped_scheme`, `skipped_int4_nonabsmax`, `skipped_fp8_nonabsmax`, `skipped_3d`, `error_<Exception>`); the four names above are the aggregation used in `verify_summary.csv`.
 
 Any `violation` row, `error` row, or missing shard report makes the result `FAILED`. `skipped` rows do not.
 
