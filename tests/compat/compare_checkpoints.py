@@ -606,8 +606,10 @@ def check_verify_report(directory, expected_tensors, source_entries, *, hidden_s
                         raise ValueError(f"verify has a violation/skipped/error row or an abnormal detail: {name}: {row}")
                     numel, count = int(row["numel"]), int(row["boundary"])
                     ratio = float(row["max_over_ratio"])
+                    # Zero violations implies ratio <= the runtime noise threshold
+                    # (bound_check.FP_NOISE_THRESHOLD = 1.0001); a larger ratio contradicts it.
                     if (numel != expected_numel or not 0 <= count <= numel
-                            or not math.isfinite(ratio) or ratio < 0):
+                            or not math.isfinite(ratio) or not 0 <= ratio <= 1.0001):
                         raise ValueError(f"verify element coverage or statistics are illegal: {name}")
                     seen.add(pair)
                     statuses[f'{row["scheme"]}|{row["status"]}'] += 1

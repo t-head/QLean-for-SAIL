@@ -467,7 +467,8 @@ def test_verify_requires_exact_coverage_and_clean_reports(checkpoint, defect):
     entries, _ = checkpoint_inventory(source)
     report_dir = source / "qlean_verify"
     report_dir.mkdir()
-    row = ["model.a.weight", "model.a.weight", "quant", "W8A8", "int8", 8, 0, 2, 1.01, "ok", ""]
+    # Zero violations require the ratio to stay within the runtime noise threshold (1.0001).
+    row = ["model.a.weight", "model.a.weight", "quant", "W8A8", "int8", 8, 0, 2, 1.00001, "ok", ""]
     if defect == "wrong-shard":
         row[0] = "norm"
     target = report_dir / "model-0.csv"
