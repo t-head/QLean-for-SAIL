@@ -152,9 +152,20 @@ def execution_errors(data, allowed_failures=None):
     if Counter(selected + data.get('deselected', [])) != Counter(data.get('collected', [])):
         errors.append('Selected and deselected nodes do not partition the collection')
     reports = data.get('reports', [])
-    expected = Counter((node, phase) for node in selected for phase in ('setup', 'call', 'teardown'))
-    if Counter((r['nodeid'], r['when']) for r in reports) != expected:
-        errors.append('Execution phases are missing, duplicated, or refer to unselected nodes')
+    # Subtests emit one call report per parameter set, so 'call' only requires >= 1 entry;
+    # setup/teardown stay unique, and reports from unselected nodes remain an error.
+    counts = Counter((r['nodeid'], r['when']) for r in reports)
+    selected_set = set(selected)
+    if any(node not in selected_set for node, _phase in counts):
+        errors.append('Execution phases refer to unselected nodes')
+    for node in selected:
+        for phase in ('setup', 'teardown'):
+            if counts[(node, phase)] != 1:
+                errors.append(f'Missing or duplicated {phase} phase: {node}')
+                break
+        else:
+            if counts[(node, 'call')] < 1:
+                errors.append('Missing call phase: ' + node)
     failures = {}
     for report in reports:
         if report.get('wasxfail') is not None or report['outcome'] == 'skipped':
