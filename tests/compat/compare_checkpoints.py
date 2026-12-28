@@ -360,6 +360,8 @@ def _compare_groups_parallel(ordered, left, right, report, chunk_bytes, max_open
     for _pair, group in ordered:
         group.sort(key=lambda n: (left[n].offset, left[n].size != 0, n))
         jobs.append((group, {n: left[n] for n in group}, {n: right[n] for n in group}))
+    if not jobs:
+        return
     with ProcessPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
         futures = [pool.submit(_compare_group_task, job, chunk_bytes, max_open_files)
                    for job in jobs]
