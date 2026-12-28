@@ -31,3 +31,4 @@ class ModelArguments:
     cpu_offload_gb: float = 300.0
 
     verify: Optional[str] = None  # CLI --verify; overrides GeneralQuantEngineModifier.verify
+    legacy_backend: str = "legacy"  # Legacy recipes are translated only when engine is selected explicitly.
