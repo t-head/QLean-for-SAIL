@@ -8,6 +8,7 @@
 from copy import deepcopy
 import fnmatch
 import json
+import sys
 
 import pytest
 
@@ -128,7 +129,10 @@ def test_exact_names_are_not_glob_patterns(name):
     ("re:foo|bar", "weight", "foo.weight", True),
     ("re:foo|bar", "weight", "foo.bias", False),
     ("re:foo(?!\\.)", "weight", "foo.weight", True),
-    ("re:.*+", "weight", "foo.weight", True),
+    # Possessive quantifiers require Python 3.11+; the package also supports 3.10.
+    pytest.param("re:.*+", "weight", "foo.weight", True,
+                 marks=pytest.mark.skipif(sys.version_info < (3, 11),
+                                          reason="possessive quantifiers need Python 3.11+")),
     ("re:(?:foo|bar)", "weight", "bar.weight", True),
 ])
 def test_module_pattern_rewrite_matches_tensor_names(pattern, param, tensor, expected):

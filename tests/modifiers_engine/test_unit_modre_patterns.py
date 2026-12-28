@@ -5,6 +5,8 @@
 
 """The 'modre:' pattern matches the module part of a tensor name with the original legacy regex and checks the parameter name separately."""
 
+import sys
+
 import pytest
 
 pytestmark = [pytest.mark.unit, pytest.mark.cpu]
@@ -15,7 +17,10 @@ pytestmark = [pytest.mark.unit, pytest.mark.cpu]
     ("modre:weight:foo|bar", "foo.bias", False),
     ("modre:weight:foo|bar", "bar.weight", True),
     ("modre:weight:foo(?!\\.)", "foo.weight", True),
-    ("modre:weight:.*+", "foo.weight", True),
+    # Possessive quantifiers require Python 3.11+; the package also supports 3.10.
+    pytest.param("modre:weight:.*+", "foo.weight", True,
+                 marks=pytest.mark.skipif(sys.version_info < (3, 11),
+                                          reason="possessive quantifiers need Python 3.11+")),
     ("modre::.*mtp.*", "model.mtp.layers.0.gate.bias", True),
     ("modre:weight:^lm_head$", "lm_head.weight", True),
     ("modre:weight:^lm_head$", "x.lm_head.weight", False),
