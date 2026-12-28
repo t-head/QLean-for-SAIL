@@ -723,6 +723,34 @@ def test_pure_dequant_covers_scaled_tensors_without_weight_suffix(tmp_path):
     assert stats["legacy_fp8_dequant"]["count"] == 2
 
 
+def test_fp8_chain_covers_scaled_tensors_without_weight_suffix(tmp_path):
+    import torch
+    from qlean.core.legacy_rules import fp8_quant_chain_rule
+    from qlean.modifiers_engine._runtime.region_router import spec_plan_fn, derive_dequant_map
+    from qlean.modifiers_engine._runtime.source_inspect import inspect_source_regions
+
+    # The legacy FP8 chain requantizes any scaled tensor, not just .weight names.
+    tensors = {
+        "model.mlp.experts.gate_up_proj": torch.ones((129, 130)).to(torch.float8_e4m3fn),
+        "model.mlp.experts.gate_up_proj_scale_inv": torch.ones((2, 2)),
+        "model.proj.weight": torch.ones((129, 130)).to(torch.float8_e4m3fn),
+        "model.proj.weight_scale_inv": torch.ones((2, 2)),
+        "model.norm.weight": torch.ones(8, dtype=torch.bfloat16),
+    }
+    source = _checkpoint(tmp_path / "source", tensors, '{"hidden_size": 8}')
+    engine, _ = fp8_quant_chain_rule({}, {"scheme": "W8A8", "ignore": []})
+    weight_map = json.loads((source / "model.safetensors.index.json").read_text())["weight_map"]
+    cfg = {"_regions": engine["regions"]}
+    # A scaled tensor without a .weight suffix is requantized, not sent to the BF16 fallback.
+    assert spec_plan_fn("model.mlp.experts.gate_up_proj", [129, 130], cfg, weight_map).ops == [
+        ("quant", "model.mlp.experts.gate_up_proj", "W8A8", None)]
+    assert spec_plan_fn("model.norm.weight", [8], cfg, weight_map).ops == [("copy", "model.norm.weight")]
+    derived = derive_dequant_map(engine["regions"])
+    assert derived["re:.*"] == "fp8_block" and derived["*"] is None
+    stats = inspect_source_regions(str(source), weight_map, engine["regions"])
+    assert stats["legacy_fp8_weights"]["count"] == 2
+
+
 @pytest.fixture
 def int4_source(tmp_path):
     import torch

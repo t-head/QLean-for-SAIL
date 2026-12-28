@@ -241,7 +241,8 @@ class LegacyFormatRules(unittest.TestCase):
                                       weights.get("optional", False)),
                                      ("fp8_block", scheme, "has_source_scale", False))
                     self.assertTrue(region_matches(weights, "model.proj.weight"))
-                    self.assertFalse(region_matches(weights, "model.proj.bias"))
+                    # The match is name-agnostic; the has_source_scale gate, not the name, excludes unscaled parameters.
+                    self.assertTrue(region_matches(weights, "model.proj.bias"))
                     if ignore:
                         region = by_name["legacy_ignore"]
                         self.assertEqual((region["src"], region["dst"], region["when"],

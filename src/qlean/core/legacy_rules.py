@@ -389,7 +389,9 @@ def fp8_quant_chain_rule(dequant, quant):
             "legacy_ignore", ignore, when="has_source_scale",
             src="fp8_block", dst="bf16", optional=True))
     regions.append({
-        "name": "legacy_fp8_weights", "match": r"re:.*\.weight$",
+        # Match by source scale, not by name suffix: the legacy FP8 chain requantizes
+        # any scaled tensor, including fused experts without a .weight suffix.
+        "name": "legacy_fp8_weights", "match": r"re:.*",
         "when": "has_source_scale", "src": "fp8_block", "dst": scheme,
     })
     regions.append(deepcopy(_FALLBACK_REGION))
