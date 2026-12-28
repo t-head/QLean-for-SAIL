@@ -147,8 +147,7 @@ def _upcast_from_mxfp(
         dst_scale = (scale.to(tl.uint32) << 23).to(tl.float32, bitcast=True)
         # E8M0 byte zero is the subnormal 2**-127, not numeric zero.
         dst_scale = tl.where(scale == 0, 2.0 ** -127, dst_scale)
-        if dst_dtype == tl.float16:
-            dst_scale = dst_scale.to(tl.float16)
+        # Keep scales in FP32 until multiplication to avoid FP16 underflow.
 
     # Upcast quantized values to intermediate dtype
     # For float32 output, use bfloat16 as intermediate to avoid precision issues

@@ -165,6 +165,22 @@ def test_mxfp8_weight_quant_runs_on_cuda():
 
 
 @pytest.mark.gpu
+def test_mxfp8_small_fp16_roundtrip_on_cuda():
+    import torch
+    from qlean.modifiers.utils import weight_quant_2D
+    from qlean.utils.upcast_from_mxfp import upcast_from_mxfp
+
+    weight = torch.zeros(1, 32, device="cuda")
+    weight[0, 0] = 2.0 ** -20
+    quantized, scales = weight_quant_2D(weight, "MXFP8")
+    assert quantized.view(torch.uint8)[0, 0].item() == 0x78  # E4M3 payload 256
+    assert scales[0, 0].item() == 99  # E8M0 scale 2**-28
+
+    reconstructed = upcast_from_mxfp(quantized, scales, torch.float16, axis=1)
+    torch.testing.assert_close(reconstructed, weight.to(torch.float16), rtol=0, atol=0)
+
+
+@pytest.mark.gpu
 def test_mxfp8_minimum_e8m0_roundtrip_on_cuda():
     import torch
     from qlean.modifiers.utils import weight_quant_2D
