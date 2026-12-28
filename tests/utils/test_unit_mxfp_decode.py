@@ -71,6 +71,16 @@ def test_offline_fp4_decode_preserves_minimum_e8m0():
     torch.testing.assert_close(dequantize_mxfp4(packed, scale), expected, rtol=0, atol=0)
 
 
+def test_mxfp8_decode_rejects_non_fp8_payload():
+    import torch
+    from qlean.utils.bound_check import dequantize_mxfp8
+
+    weight = torch.full((1, 32), 126, dtype=torch.uint8)
+    scale = torch.full((1, 1), 127, dtype=torch.uint8)
+    with pytest.raises(TypeError, match="weight dtype=torch.float8_e4m3fn"):
+        dequantize_mxfp8(weight, scale)
+
+
 @pytest.mark.parametrize("scale_shape", [(1, 1), (2, 2), (3, 1)])
 def test_mxfp8_decode_rejects_broadcast_or_mismatched_scale_shapes(scale_shape):
     import torch

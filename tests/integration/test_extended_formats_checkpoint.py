@@ -265,8 +265,8 @@ def _assert_compressed_config(config, scheme):
     pytest.param("new", "FP8_BLOCK", "dot", marks=pytest.mark.cpu),
     pytest.param("new", "MXFP4", "underscore", marks=pytest.mark.gpu),
     pytest.param("new", "MXFP4", "dot", marks=pytest.mark.gpu),
-    pytest.param("new", "MXFP8", "underscore", marks=pytest.mark.gpu),
-    pytest.param("new", "MXFP8", "dot", marks=pytest.mark.gpu),
+    pytest.param("new", "MXFP8", "underscore", marks=pytest.mark.cpu),
+    pytest.param("new", "MXFP8", "dot", marks=pytest.mark.cpu),
     pytest.param("legacy", "FP8_DYNAMIC", "underscore", marks=pytest.mark.gpu),
     pytest.param("legacy", "FP8_BLOCK", "underscore", marks=pytest.mark.gpu),
     pytest.param("legacy", "MXFP4", "underscore", marks=pytest.mark.gpu),
@@ -717,7 +717,7 @@ def test_expert_fused_to_nvfp4_checkpoint(checkpoint_factory, build_conversion, 
     assert report["by_scheme_status"] == {"NVFP4|ok": 1}
 
 
-@pytest.mark.gpu
+@pytest.mark.cpu
 def test_expert_unpack_to_mxfp8_checkpoint(checkpoint_factory, build_conversion, recipe_factory):
     import torch
 

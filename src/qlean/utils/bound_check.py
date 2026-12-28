@@ -187,6 +187,10 @@ def dequantize_mxfp8(weight: torch.Tensor, scale: torch.Tensor,
     broadcasting is not a supported MXFP8 layout. Finite products saturate like
     the runtime kernel, while invalid payloads and scales remain non-finite.
     """
+    if weight.dtype != torch.float8_e4m3fn:
+        raise TypeError(
+            f"dequantize_mxfp8 expects weight dtype=torch.float8_e4m3fn, got {weight.dtype}"
+        )
     if scale.dtype != torch.uint8:
         raise TypeError(
             f"dequantize_mxfp8 expects scale dtype=torch.uint8, got {scale.dtype}"
@@ -396,15 +400,12 @@ def _score_bound(error: torch.Tensor, bound: torch.Tensor,
     # indexed copy) for the hot skip_tail_stats path; take the compressed
     # view only for the quantile branch.
     positive_bound = bound > 0
-    safe_bound = torch.where(positive_bound, bound, torch.ones_like(bound))
+    safe_bound = bound.masked_fill(~positive_bound, 1)
     ratio_full = error / safe_bound
     zero_bound = bound == 0
-    ratio_full = torch.where(
-        zero_bound & (error == 0), torch.zeros_like(ratio_full), ratio_full,
-    )
-    ratio_full = torch.where(
-        (bound < 0) | (zero_bound & (error > 0)),
-        torch.full_like(ratio_full, float('inf')), ratio_full,
+    ratio_full.masked_fill_(zero_bound & (error == 0), 0)
+    ratio_full.masked_fill_(
+        (bound < 0) | (zero_bound & (error > 0)), float('inf'),
     )
     ratio_full.masked_fill_(~evaluable, float('-inf'))
     max_over_ratio = ratio_full.max().item()

@@ -16,10 +16,10 @@ SRC_KINDS = ("bf16", "fp8_block", "nvfp4", "int4", "mxfp4", "mxfp8")
 DST_KINDS = ("bf16", "W8A8", "FP8_DYNAMIC", "FP8_BLOCK", "MXFP4", "MXFP8",
              "NVFP4", "acext_int4", "passthrough")
 
-# The block/MX dequantizers and the MX encoders are Triton kernels; they need a device.
-# NVFP4 is pure torch, so it stays CPU-testable.
+# Block/MX source dequantizers and the MXFP4 encoder are Triton kernels.
+# MXFP8/NVFP4 destination encoding is pure torch and stays CPU-testable.
 _DEVICE_SRCS = frozenset({"fp8_block", "mxfp4", "mxfp8"})
-_DEVICE_DSTS = frozenset({"MXFP4", "MXFP8"})
+_DEVICE_DSTS = frozenset({"MXFP4"})
 # `dst: passthrough` copies weight bytes plus exactly one scale tensor, so sources whose
 # auxiliary metadata cannot be expressed that way (nvfp4 needs a local + a global scale,
 # int4 needs a groupwise bf16 scale whose group_size lives in the recipe) are rejected.
