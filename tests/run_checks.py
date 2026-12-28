@@ -156,8 +156,10 @@ def execution_errors(data, allowed_failures=None):
     # setup/teardown stay unique, and reports from unselected nodes remain an error.
     counts = Counter((r['nodeid'], r['when']) for r in reports)
     selected_set = set(selected)
-    if any(node not in selected_set for node, _phase in counts):
-        errors.append('Execution phases refer to unselected nodes')
+    valid_phases = {'setup', 'call', 'teardown'}
+    if any(node not in selected_set or phase not in valid_phases
+           for node, phase in counts):
+        errors.append('Execution phases refer to unselected nodes or use an unknown phase')
     for node in selected:
         for phase in ('setup', 'teardown'):
             if counts[(node, phase)] != 1:

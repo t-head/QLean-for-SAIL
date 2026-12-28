@@ -182,14 +182,14 @@ def test_dual_ppu_entry_requires_exactly_two_visible_cards(count):
             AUDIT['require_dual_card'](count)
 
 
-@pytest.mark.parametrize('damage', ['missing_call', 'missing_teardown', 'duplicate', 'skip', 'xfail',
+@pytest.mark.parametrize('damage', ['missing_call', 'missing_teardown', 'duplicate_setup', 'skip', 'xfail',
                                    'internal_error', 'empty', 'deselect', 'collection_error'])
 def test_execution_audit_rejects_incomplete_or_hidden_results(complete_record, damage):
     data = deepcopy(complete_record)
     if damage in ('missing_call', 'missing_teardown'):
         data['reports'].pop(1 if damage == 'missing_call' else 2)
-    elif damage == 'duplicate':
-        data['reports'].append(data['reports'][1].copy())
+    elif damage == 'duplicate_setup':
+        data['reports'].append(data['reports'][0].copy())
     elif damage == 'skip':
         data['reports'][1]['outcome'] = 'skipped'
     elif damage == 'xfail':
@@ -203,6 +203,12 @@ def test_execution_audit_rejects_incomplete_or_hidden_results(complete_record, d
     else:
         data['collection_errors'] = ['import failed']
     assert AUDIT['execution_errors'](data)
+
+
+def test_execution_audit_accepts_subtest_call_reports(complete_record):
+    data = deepcopy(complete_record)
+    data['reports'].append(data['reports'][1].copy())
+    assert not AUDIT['execution_errors'](data)
 
 
 @pytest.mark.parametrize('damage', [None, 'interrupted', 'wrong_node', 'wrong_phase', 'wrong_reason'])
