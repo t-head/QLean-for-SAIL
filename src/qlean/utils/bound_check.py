@@ -218,11 +218,8 @@ def dequantize_mxfp8(weight: torch.Tensor, scale: torch.Tensor,
     grouped = fp32.reshape(*batch_dims, n_groups, group_size)
     expanded_scale = dq_scale.unsqueeze(-1)
     out = grouped * expanded_scale
-    finite_product = torch.isfinite(grouped) & torch.isfinite(expanded_scale)
     max_float = torch.finfo(torch.float32).max
-    out = torch.where(
-        finite_product, out.clamp(min=-max_float, max=max_float), out,
-    )
+    out.clamp_(min=-max_float, max=max_float)
     return out.reshape(*batch_dims, padded_K)[..., :K]
 
 
