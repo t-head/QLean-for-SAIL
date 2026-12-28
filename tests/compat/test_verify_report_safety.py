@@ -15,6 +15,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+
+# Markers are optional so these files also run under plain unittest.
+try:
+    import pytest
+except ImportError:
+    pass
+else:
+    pytestmark = [pytest.mark.unit, pytest.mark.cpu]
+
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = ["tensor_name", "out_name", "op_kind", "scheme", "quant_mode", "numel",
           "violations", "boundary", "max_over_ratio", "status", "detail"]

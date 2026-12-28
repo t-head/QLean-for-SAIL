@@ -11,6 +11,15 @@ import sys
 import types
 import unittest
 
+
+# Markers are optional so these files also run under plain unittest.
+try:
+    import pytest
+except ImportError:
+    pass
+else:
+    pytestmark = [pytest.mark.unit, pytest.mark.cpu]
+
 ROOT = Path(__file__).resolve().parents[2]
 SCALE_UTILS_FILE = "src/qlean/modifiers_engine/_runtime/scale_utils.py"
 LEGACY_RULES_FILE, ROUTES_FILE = "src/qlean/core/legacy_rules.py", "src/qlean/core/routes.py"

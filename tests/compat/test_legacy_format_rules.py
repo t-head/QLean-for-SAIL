@@ -17,6 +17,15 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+
+# Markers are optional so these files also run under plain unittest.
+try:
+    import pytest
+except ImportError:
+    pass
+else:
+    pytestmark = [pytest.mark.unit, pytest.mark.cpu]
+
 ROOT = Path(__file__).resolve().parents[2]
 GENERAL = ("W8A8", "FP8_BLOCK", "FP8_DYNAMIC", "MXFP4")
 FP8 = ("W8A8", "FP8_BLOCK", "FP8_DYNAMIC")

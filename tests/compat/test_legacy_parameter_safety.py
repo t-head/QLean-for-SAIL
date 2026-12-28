@@ -12,6 +12,15 @@ from pathlib import Path
 import unittest
 
 
+# Markers are optional so these files also run under plain unittest.
+try:
+    import pytest
+except ImportError:
+    pass
+else:
+    pytestmark = [pytest.mark.unit, pytest.mark.cpu]
+
+
 def load_rules():
     path = Path(__file__).resolve().parents[2] / "src/qlean/core/legacy_rules.py"
     spec = importlib.util.spec_from_file_location("legacy_parameter_safety_rules", path)
