@@ -117,7 +117,7 @@ Auto mode picks a built-in recipe for you; Manual mode lets you use your own.
 [verify] Result: PASSED | Checked 141/141 shards, 59044 rows = ok 59044 / violation 0 / skipped 0 / error 0
 ```
 
-It applies only to `GeneralQuantEngineModifier` recipes. It covers 2D `W8A8`, `FP8_DYNAMIC`, `MXFP4`, `MXFP8` and `NVFP4` operations. Unsupported schemes are recorded as `skipped`. For the report layout, status semantics, and interaction with resume, see [docs/verification.md](docs/verification.md).
+It applies only to `GeneralQuantEngineModifier` recipes. It covers 2D `W8A8`, `FP8_DYNAMIC`, `MXFP4`, `MXFP8` and `NVFP4` tensors, and passthrough byte equality. `NVFP4` and `MXFP8` also check 3D fused experts per expert; other schemes record them as `skipped` — use `expert_mode: unpack` to verify them per expert. Quantized destinations without a bound check (e.g. `FP8_BLOCK`) and unknown schemes are recorded as `skipped`. For the report layout, status semantics, and interaction with resume, see [docs/verification.md](docs/verification.md).
 
 ## Documentation
 

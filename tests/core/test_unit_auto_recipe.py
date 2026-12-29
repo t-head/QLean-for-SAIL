@@ -60,7 +60,7 @@ def test_zero_hit_regions_and_or_patterns_are_pruned(auto_case):
     assert spec_plan_fn("model.experts.0.weight", [2, 4], cfg).ops == [
         ("quant", "model.experts.0.weight", "W8A8", None),
     ]
-    assert spec_plan_fn("model.proj.bias", [2], cfg).ops == [("copy", "model.proj.bias")]
+    assert spec_plan_fn("model.proj.bias", [2], cfg).ops == [("passthrough", "model.proj.bias", "bf16", ("model.proj.bias",))]
 
 
 def test_fallback_is_retained_without_weight_hits(auto_case):
@@ -105,7 +105,7 @@ def test_architecture_visual_mtp_and_gate_rules(auto_case, architecture, qwen_vl
         ignored.add(gate)
     for key in (*special, gate, regular, "lm_head.weight"):
         result = spec_plan_fn(key, [2, 4], cfg)
-        expected = [("copy", key)] if key in ignored else [("quant", key, scheme, None)]
+        expected = [("passthrough", key, "bf16", (key,))] if key in ignored else [("quant", key, scheme, None)]
         assert result.ops == expected, key
         assert result.meta["region"] == ("ignore" if key in ignored else "weights"), key
 

@@ -33,9 +33,12 @@ The directory is created when the first shard is processed and the summary files
 
 ## Coverage
 
-Verified: 2D `W8A8`, `FP8_DYNAMIC`, `MXFP4`, `MXFP8`; 2D and 3D `NVFP4`. `MXFP8` uses the E4M3 per-group bound.
+Verified:
 
-Other schemes and unsupported dimensions are recorded as `skipped_scheme` or `skipped_<N>d`.
+- bound-checked quantized destinations: 2D `W8A8` (INT8 per-channel), `FP8_DYNAMIC`, `MXFP4` (E8M0 group scales), `MXFP8` (E4M3 per-group bound), and `NVFP4` (exact E2M1 grid bound using the stored FP8 local and FP32 global scales). `NVFP4` and `MXFP8` also check 3D fused experts per expert. Other quantized destinations (e.g. `FP8_BLOCK`) have no bound check yet and are recorded as `skipped_scheme`;
+- `dst: passthrough`: every copied tensor (weight and all companion scales) is compared byte-for-byte with its source — explicit passthrough, fallback, default-dst and TOP copies alike.
+
+Records `skipped_3d` for 3D fused-expert tensors of schemes other than `NVFP4` and `MXFP8` (per-expert scales cannot be flattened) — use `expert_mode: unpack` to verify them as 2D — and `skipped_scheme` for unknown schemes.
 
 ## Reading the Result
 
@@ -53,7 +56,7 @@ The run ends with a verdict:
 | `error` | Verification itself failed (OOM, shape mismatch, …) | Fix the cause — the row carries no verdict on the quantization |
 | `skipped` | Not verified (see coverage above) | Confirm it matches expectations |
 
-`<shard>.csv` carries the specific reason in `status` (`skipped_scheme`, `skipped_int4_nonabsmax`, `skipped_fp8_nonabsmax`, `skipped_3d`, `error_<Exception>`); the four names above are the aggregation used in `verify_summary.csv`.
+`<shard>.csv` carries the specific reason in `status` (`skipped_scheme`, `skipped_fp8_nonabsmax`, `skipped_3d`, `error_<Exception>`); the four names above are the aggregation used in `verify_summary.csv`.
 
 Any `violation` row, `error` row, or missing shard report makes the result `FAILED`. `skipped` rows do not.
 

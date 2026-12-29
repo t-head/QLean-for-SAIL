@@ -11,7 +11,9 @@ import re
 from copy import deepcopy
 from typing import Callable, Optional, Sequence, Union
 
-from qlean.modifiers_engine._runtime.plan import Plan, ROW_WISE_SCHEMES
+from qlean.modifiers_engine._runtime.plan import (
+    Plan, ROW_WISE_SCHEMES, has_scaled_companion, passthrough_source_keys,
+)
 from qlean.modifiers_engine._runtime.scale_utils import (
     find_scale_name, output_scale_name, output_weight_name,
 )
@@ -35,7 +37,6 @@ def param_name(name: str) -> str:
 SRC_KINDS = ("bf16", "fp8_block", "nvfp4", "int4", "mxfp4", "mxfp8")
 DST_KINDS = ("bf16", "W8A8", "MXFP4", "MXFP8", "NVFP4", "FP8_DYNAMIC",
              "FP8_BLOCK", "acext_int4", "passthrough")
-PASSTHROUGH_SRCS = ("bf16", "fp8_block", "mxfp4", "mxfp8")
 WHEN_KINDS = ("always", "has_source_scale", "no_source_scale")
 EXPERT_MODES = ("none", "unpack")
 FP8_SEARCH_DSTS = frozenset({"FP8_DYNAMIC", "FP8_BLOCK"})
@@ -359,11 +360,6 @@ def validate_regions(regions: list) -> None:
                 )
 
         if dst == "passthrough":
-            if eff_src not in PASSTHROUGH_SRCS:
-                raise ValueError(
-                    f"region {name!r}: passthrough supports {PASSTHROUGH_SRCS}; "
-                    f"src={eff_src!r} requires additional auxiliary-tensor semantics"
-                )
             if expert_mode != "none" or split_gate_up or transpose is True:
                 raise ValueError(
                     f"region {name!r}: passthrough cannot unpack, split or transpose weights"
@@ -636,17 +632,20 @@ def compile_region_to_ops(name: str, shape: list, region: dict,
         )
 
     if dst is None:
-        return [("copy", name)]
+        if has_scaled_companion(name, weight_map):
+            raise ValueError(
+                f"{name}: companion scale tensors present but no dst given; "
+                "scaled weights need an explicit region with src/dst, not a silent copy"
+            )
+        return [("passthrough", name, "bf16")]
 
     if dst == "bf16":
         return [("cast", output_weight_name(name), "bf16")]
 
     if is_passthrough(region):
         src = effective_src(region)
-        out_base = output_weight_name(name)
-        if src == "bf16":
-            return [("copy", out_base)]
-        return [("passthrough_quant", out_base, src, scale(out_base))]
+        # Every source is copied unchanged, bf16 included.
+        return [("passthrough", name, src)]
 
     if expert_mode == "unpack":
         # The K gate and the transpose share one unfolded layout decision.
@@ -716,22 +715,29 @@ def region_search_cfg(region: dict) -> Optional[dict]:
 def spec_plan_fn(name: str, shape: list, cfg: dict, weight_map=None,
                  decoded_shape: bool = False, *, matcher=None) -> Plan:
     if "." not in name:
-        return Plan([("copy", name)], tag="TOP")
+        return Plan([("passthrough", name, "bf16", (name,))], tag="TOP")
 
     meta = {"module_name": module_name(name)}
 
     region = match_region(name, shape, weight_map, cfg["_regions"], matcher=matcher)
     if region is None:
-        return Plan([("copy", name)], tag="COPY", meta=meta)
+        if has_scaled_companion(name, weight_map):
+            raise ValueError(
+                f"{name}: companion scale tensors present but no region matched; "
+                "scaled weights need an explicit region with src/dst, not a silent copy"
+            )
+        return Plan([("passthrough", name, "bf16", (name,))], tag="COPY", meta=meta)
 
     ops = compile_region_to_ops(name, shape, region, cfg, decoded_shape,
                                 weight_map=weight_map)
-    if is_passthrough(region) and effective_src(region) != "bf16" and weight_map is not None:
-        if find_scale_name(name, weight_map, kind=SRC_KIND[effective_src(region)]) is None:
-            raise ValueError(
-                f"[passthrough] {name}: source scale missing from weight_map; "
-                f"use when: has_source_scale to exclude unscaled weights"
-            )
+    # Resolve passthrough keys at plan time (clear missing-key errors).
+    resolved = []
+    for op in ops:
+        if op[0] == "passthrough":
+            keys = passthrough_source_keys(op, name, weight_map)
+            op = op + (tuple(keys),)
+        resolved.append(op)
+    ops = resolved
     meta["region"] = region["name"]
     meta["dst"] = region.get("dst")
     meta["src"] = effective_src(region)
@@ -771,7 +777,7 @@ def spec_on_plan(name: str, plan: Plan, ctx) -> None:
             break
         if ((op[0] == "quant" and op[2] == "FP8_BLOCK")
                 or (op[0] == "expert_quant" and op[5] == "FP8_BLOCK")
-                or (op[0] == "passthrough_quant" and op[2] == "fp8_block")):
+                or (op[0] == "passthrough" and op[2] == "fp8_block")):
             # Broad region patterns may include experts handled by an earlier region.
             ctx.append("fp8_blockwise_found", module_name(op[1]))
 

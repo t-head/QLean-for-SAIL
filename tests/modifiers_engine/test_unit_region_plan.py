@@ -106,11 +106,23 @@ def test_fallback_copies_without_quantization(recipe_factory, tensor_factory, qu
     weight = tensor_factory((4,), pattern="arange")
     result = router.spec_plan_fn("model.proj.bias", [4], cfg)
     assert result.meta["region"] == "fallback"
-    assert result.ops == [("copy", "model.proj.bias")]
+    assert result.ops == [("passthrough", "model.proj.bias", "bf16", ("model.proj.bias",))]
     outputs = executor.execute_op(result.ops[0], weight, cfg)
     assert [name for name, _ in outputs] == ["model.proj.bias"]
     assert outputs[0][1] is weight
     assert calls == []
+
+
+def test_fallback_rejects_scaled_weights():
+    from qlean.modifiers_engine._runtime import region_router as router
+
+    # A quantized weight must never be silently copied: it needs an explicit region.
+    weight_map = {"x.weight": "a", "x.weight_scale_inv": "a"}
+    for regions in ([{"name": "fallback", "match": "*"}],
+                    [{"name": "other", "match": "y.weight", "dst": "W8A8"}]):
+        cfg = {"_regions": router.normalize_regions(regions)}
+        with pytest.raises(ValueError, match="scaled weights need an explicit region"):
+            router.spec_plan_fn("x.weight", [2, 4], cfg, weight_map=weight_map)
 
 
 @pytest.mark.parametrize("dtype_name", ["float32", "float16", "bfloat16"])
@@ -388,7 +400,7 @@ def test_prepared_matcher_snapshot_isolation_and_rebuild():
     cfg = {"_regions": regions}
     assert router.spec_plan_fn("x.weight", [2, 4], cfg, matcher=old).ops == [
         ("quant", "x.weight", "W8A8", None)]
-    assert router.spec_plan_fn("x.weight", [2, 4], cfg, matcher=fresh).ops == [("copy", "x.weight")]
+    assert router.spec_plan_fn("x.weight", [2, 4], cfg, matcher=fresh).ops == [("passthrough", "x.weight", "bf16", ("x.weight",))]
     assert router.spec_plan_fn("y.weight", [2, 4], cfg, matcher=fresh).ops == [
         ("quant", "y.weight", "FP8_DYNAMIC", None)]
 
@@ -536,7 +548,7 @@ def test_prepared_callbacks_spawn_and_fingerprint(tmp_path):
     assert restored[2]("x.weight", [2, 4], cfg) is True
     with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
         result = pool.submit(callback, "x.weight", [2, 4], cfg).result(timeout=60)
-    assert result.ops == [("copy", "x.weight")]
+    assert result.ops == [("passthrough", "x.weight", "bf16", ("x.weight",))]
     clone = pickle.loads(pickle.dumps(matcher))
     clone.regions[0]["dst"] = "W8A8"
     assert matcher.regions[0]["dst"] == "passthrough"
