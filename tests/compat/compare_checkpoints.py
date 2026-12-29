@@ -586,6 +586,7 @@ def check_verify_report(directory, expected_tensors, source_entries, *, hidden_s
         if files != required:
             raise ValueError(f"verify shard coverage is incomplete or has extra reports: {files ^ required}")
         seen, statuses, boundary = set(), Counter(), 0
+        copy_seen = set()
         for shard in sorted(verifiable):
             with (root / (Path(shard).stem + ".csv")).open(newline="", encoding="utf-8") as f:
                 reader = csv.DictReader(f)
@@ -596,6 +597,18 @@ def check_verify_report(directory, expected_tensors, source_entries, *, hidden_s
                 for row in reader:
                     name = row["tensor_name"]
                     pair = (name, row["out_name"])
+                    if (row["op_kind"] in ("copy", "passthrough")
+                            and (row["scheme"] == "copy" or row["scheme"].startswith("passthrough_"))):
+                        # Explicit passthrough copies (bf16 or quantized sources) are
+                        # byte-compared by the engine; accept them as legal records.
+                        entry = source_entries[name]
+                        if (pair in copy_seen
+                                or row["status"] != "ok" or int(row["violations"]) != 0
+                                or row["detail"] or int(row["numel"]) != math.prod(entry.shape)):
+                            raise ValueError(f"verify copy record is abnormal: {name}: {row}")
+                        copy_seen.add(pair)
+                        statuses[f'{row["scheme"]}|{row["status"]}'] += 1
+                        continue
                     if pair not in expected_rows or pair in seen:
                         raise ValueError(f"verify has an extra, wrong or duplicated record: {pair}")
                     entry = source_entries[name]
@@ -623,16 +636,21 @@ def check_verify_report(directory, expected_tensors, source_entries, *, hidden_s
         if (coverage["covered_shards"] != len(verifiable) or coverage["total_shards"] != len(shards)
                 or set(coverage["missing"]) != blank):
             raise ValueError("verify summary shard coverage does not match")
-        if (info["data_rows"] != len(seen) or info["by_scheme_status"] != dict(statuses)
+        if (info["data_rows"] != len(seen) + len(copy_seen) or info["by_scheme_status"] != dict(statuses)
                 or any(info[k] != 0 for k in ("error_rows", "violation_shards", "error_shards"))
-                or info["cross_check"] != {"stats_verify_rows": len(seen), "stats_verify_errors": 0,
+                or info["cross_check"] != {"stats_verify_rows": len(seen) + len(copy_seen), "stats_verify_errors": 0,
                                            "rows_match": True, "errors_match": True}):
             raise ValueError("verify JSON summary does not match the per-row results")
         with (root / "verify_summary.csv").open(newline="", encoding="utf-8") as f:
             summary = list(csv.DictReader(f))
-        if len(summary) != 1 or summary[0]["scheme"] != scheme:
+        scheme_rows = [r for r in summary if r["scheme"] == scheme]
+        copy_rows = [r for r in summary if r["scheme"] == "copy" or r["scheme"].startswith("passthrough_")]
+        if len(scheme_rows) != 1 or len(scheme_rows) + len(copy_rows) != len(summary):
             raise ValueError("verify CSV summary scheme does not match")
-        row = summary[0]
+        if any(int(r["violation"]) or int(r["error"]) or int(r["total_violations"])
+               for r in copy_rows):
+            raise ValueError("verify CSV copy summary is abnormal")
+        row = scheme_rows[0]
         expected_counts = {"tensors": len(seen), "ok": len(seen), "violation": 0, "skipped": 0,
                            "error": 0, "total_violations": 0, "total_boundary": boundary}
         if any(int(row[k]) != value for k, value in expected_counts.items()):

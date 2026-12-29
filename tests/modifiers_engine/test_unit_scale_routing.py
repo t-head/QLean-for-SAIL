@@ -212,7 +212,7 @@ def test_passthrough_requires_source_scale_in_plan(src):
         {"name": "keep", "match": "*.weight", "src": src, "dst": "passthrough"},
         {"name": "fallback", "match": "*"},
     ]}
-    with pytest.raises(ValueError, match="x.weight: source scale missing"):
+    with pytest.raises(ValueError, match=r"x.weight has no \w+ scale in weight_map"):
         spec_plan_fn("x.weight", [2, 4], cfg, {"x.weight": "a.safetensors"})
 
 

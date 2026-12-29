@@ -15,14 +15,15 @@ import torch
 
 from qlean.modifiers.utils import weight_quant
 from qlean.modifiers_engine._runtime.context import LazyWeight
-from qlean.modifiers_engine._runtime.scale_utils import find_scale_name
+from qlean.modifiers_engine._runtime.scale_utils import SCALE_RULES_BY_KIND, find_scale_name
 from qlean.utils.nvfp4_quant import NVFP4_INPUT_GLOBAL_SCALE
 from qlean.utils.pack_acext_int4 import preprocess_weight_for_a8w4_torch
 
 logger = logging.getLogger(__name__)
 
 # Bump on IR semantic changes to invalidate output fingerprints.
-PLAN_IR_VERSION = "1"
+# "2": passthrough copies every source unchanged and verifies all copies.
+PLAN_IR_VERSION = "2"
 
 # Only row-independent schemes remain bit-exact across arbitrary row chunks.
 ROW_WISE_SCHEMES = frozenset({"W8A8", "FP8_DYNAMIC"})
@@ -46,9 +47,8 @@ def _normalize_plan(result) -> Plan:
     )
 
 
-# ("copy", out_name)
 # ("cast", out_name, dtype_str): bf16 or fp32.
-# ("passthrough_quant", out_base, src, scale_spec=None)
+# ("passthrough", src_name, src, keys): keys resolved at plan time.
 # ("quant", out_base, scheme, scale_spec=None)
 # ("expert_quant", out_base, expert_idx, role, transpose, scheme, scale_spec=None)
 # ("quant_pack_acext", out_base, scale_spec=None)
@@ -56,12 +56,89 @@ def _normalize_plan(result) -> Plan:
 # scale_spec: None -> "_scale" suffix; leading "."/"_" -> suffix; otherwise a full key.
 # Internal-only op: (quant_int4_groupwise, out_base, group_size).
 # Fixed CT triplet names; no scale_spec, reshape, or 3D expansion.
-OP_TYPES = frozenset({"copy", "cast", "passthrough_quant",
+OP_TYPES = frozenset({"cast", "passthrough",
                       "quant", "expert_quant", "quant_pack_acext",
                       "quant_int4_groupwise"})
 
-# Reject sources without implemented passthrough semantics, even if routing allows them.
-_PASSTHROUGH_SRC_KIND = {"mxfp4": "mxfp4", "mxfp8": "mxfp8", "fp8_block": "fp8"}
+def _scale_kind_for(src: str) -> str:
+    """Map a passthrough src to its scale-rule kind; membership in
+    SCALE_RULES_BY_KIND decides whether the layout is known."""
+    return "fp8" if src == "fp8_block" else src
+
+
+def _stripped_weight_base(name: str) -> str:
+    """Strip a packed suffix to recover the module's canonical weight base."""
+    return name.removesuffix("_packed")
+
+
+def has_scaled_companion(src_name: str, weight_map: dict) -> bool:
+    """True when the weight has scale-like companions (i.e. it is quantized)."""
+    if not weight_map:
+        return False
+    from qlean.modifiers_engine._runtime.region_router import CONSUMED_SOURCE_SUFFIXES
+    suffixes = tuple({s for suffixes in CONSUMED_SOURCE_SUFFIXES.values() for s in suffixes})
+    module = _stripped_weight_base(src_name).removesuffix(".weight")
+    for key in weight_map:
+        if key == src_name or not key.endswith(suffixes):
+            continue
+        if key.startswith(module + ".") or key.startswith(src_name + "_"):
+            return True
+    return False
+
+
+def passthrough_source_keys(op: tuple, src_name: str, weight_map: dict) -> list:
+    """Keys copied by a passthrough op: the weight first, then its companions.
+
+    Never rename: NVFP4 *_scale_2 is a multiplier while *_global_scale is a
+    divisor, so renaming without inverting would corrupt the checkpoint.
+    Companions consumed by the source filter must be emitted or they are lost.
+    """
+    src = op[2]
+    if src == "bf16":
+        return [src_name]
+    scale_kind = _scale_kind_for(src)
+    if scale_kind not in SCALE_RULES_BY_KIND:
+        if has_scaled_companion(src_name, weight_map):
+            raise ValueError(
+                f"[passthrough] {src_name}: src={src!r} has scale companions but no "
+                "known layout; register its scale rules or handle it explicitly"
+            )
+        return [src_name]
+    if weight_map is None:
+        raise ValueError(
+            "passthrough requires ctx.weight_map to locate source scales"
+        )
+    scale_src = find_scale_name(src_name, weight_map, kind=scale_kind)
+    if scale_src is None:
+        raise ValueError(
+            f"[passthrough] Source {src_name} has no {scale_kind} scale in "
+            f"weight_map; use when: has_source_scale to exclude unscaled weights"
+        )
+    keys = [src_name, scale_src]
+    if src == "nvfp4":
+        base = _stripped_weight_base(src_name)
+        # Same global-scale derivation as the dequant provider.
+        candidates = (f"{base}_global_scale", f"{base}_scale_2", f"{scale_src}_2",
+                      f"{scale_src.removesuffix('_scale')}_global_scale")
+        if not any(key in weight_map for key in candidates):
+            raise ValueError(
+                f"[passthrough] Source {src_name} has no nvfp4 global scale in "
+                f"weight_map; tried {candidates}"
+            )
+
+    # Carry every remaining consumed companion of this module (e.g.
+    # NVFP4 input_scale / input_global_scale, MXFP4 weight_offset). Lazy import:
+    # region_router imports this module at load time.
+    from qlean.modifiers_engine._runtime.region_router import CONSUMED_SOURCE_SUFFIXES
+    suffixes = CONSUMED_SOURCE_SUFFIXES[src]
+    module = _stripped_weight_base(src_name).removesuffix(".weight")
+    paired = set(keys)
+    for key in sorted(weight_map):
+        if key in paired or not key.endswith(suffixes):
+            continue
+        if key.startswith(module + ".") or key.startswith(src_name + "_"):
+            keys.append(key)
+    return keys
 
 
 def _quant_scale_name(op: tuple) -> str:
@@ -79,12 +156,10 @@ def _quant_scale_name(op: tuple) -> str:
         spec = op[2] if len(op) > 2 else None
     elif kind == "expert_quant":
         spec = op[6] if len(op) > 6 else None
-    elif kind == "passthrough_quant":
-        spec = op[3] if len(op) > 3 else None
     else:
         raise ValueError(
-            f"_quant_scale_name expects quant/quant_pack_acext/expert_quant/"
-            f"passthrough_quant, got {kind!r}"
+            f"_quant_scale_name expects quant/quant_pack_acext/expert_quant, "
+            f"got {kind!r}"
         )
 
     if spec is None:
@@ -257,10 +332,15 @@ def op_output_names(op: tuple) -> list:
     kind = op[0]
     if kind == "quant_int4_groupwise":
         return _int4_groupwise_output_names(op)
-    if kind == "copy":
-        return [op[1]]
     if kind == "cast":
         return [op[1]]
+    if kind == "passthrough":
+        if len(op) != 4 or not isinstance(op[3], (tuple, list)):
+            raise ValueError(
+                "passthrough requires plan-time resolved keys: "
+                "(kind, src_name, src, keys)"
+            )
+        return list(op[3])
     if op_scheme(op) == "NVFP4":
         return [f"{op[1]}_packed", _quant_scale_name(op), f"{op[1]}_global_scale",
                 _nvfp4_input_global_scale_name(op[1])]
@@ -314,9 +394,6 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
                src_name: Optional[str] = None) -> list:
     kind = op[0]
 
-    if kind == "copy":
-        return [(op[1], weight)]
-
     if kind == "cast":
         _, out_name, dtype_str = op
         dtype = _CAST_DTYPE_MAP.get(dtype_str)
@@ -327,56 +404,96 @@ def execute_op(op: tuple, weight: torch.Tensor, cfg: dict, ctx=None, *,
             )
         return [(out_name, weight.to(dtype))]
 
-    if kind == "passthrough_quant":
-        _, out_base, src = op[:3]
-        scale_kind = _PASSTHROUGH_SRC_KIND.get(src)
-        if scale_kind is None:
+    if kind == "passthrough":
+        src = op[2]
+        if src == "bf16":
+            # Plain copy of any dtype (fallback and default-dst tensors included).
+            return [(op[1], weight)]
+        known = _scale_kind_for(src) in SCALE_RULES_BY_KIND
+        if known and ctx is None:
             raise ValueError(
-                f"passthrough_quant is not implemented for src={src!r}; "
-                f"supported: {sorted(_PASSTHROUGH_SRC_KIND)}"
+                "passthrough requires ctx to load source scales across shards via ctx.weight_map"
             )
-        if ctx is None:
-            raise ValueError(
-                "passthrough_quant requires ctx to load source scales across shards via ctx.weight_map"
-            )
-        if src_name is None:
-            raise ValueError(
-                f"passthrough_quant requires src_name: normalized output key "
-                f"{out_base!r} cannot identify the source scale"
-            )
-        expected_dtypes = ((torch.int8, torch.uint8) if src == "mxfp4" else
-                           (torch.float8_e4m3fn, torch.float8_e5m2))
-        if weight.dtype not in expected_dtypes:
-            raise ValueError(
-                f"[passthrough] Source {src_name} declares src={src}, got {weight.dtype}"
-            )
-        # Resolve scales from source keys, not normalized output keys.
-        scale_name = find_scale_name(src_name, ctx.weight_map, kind=scale_kind)
-        if scale_name is None:
-            raise ValueError(
-                f"[passthrough] Source {src_name} has no {scale_kind} scale in weight_map"
-            )
-        scale = ctx.get_tensor_cpu(scale_name)
+        if known:
+            if src == "mxfp4":
+                expected_dtypes = (torch.int8, torch.uint8)
+            elif src == "nvfp4":
+                expected_dtypes = (torch.uint8,)
+            elif src == "int4":
+                expected_dtypes = (torch.int32, torch.int8, torch.uint8)
+            else:
+                expected_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+            if weight.dtype not in expected_dtypes:
+                raise ValueError(
+                    f"[passthrough] Source {op[1]} declares src={src}, got {weight.dtype}"
+                )
+
+        # Output keys are the source keys resolved at plan time.
+        keys = op_output_names(op)
+        produced = []
+        for index, key in enumerate(keys):
+            tensor = weight if index == 0 else ctx.get_tensor_cpu(key)
+            produced.append((key, tensor))
+
+        known = _scale_kind_for(src) in SCALE_RULES_BY_KIND
+        if not known:
+            return produced  # unknown layouts copy as-is, no scale contract to check
+        scale = produced[1][1]
         if src in ("mxfp4", "mxfp8"):
+            # MXFP4 weights are packed (K/2 columns) with a 32-element group, so the
+            # divisor is 16; MXFP8 weights keep all K columns and the divisor is 32.
             group = 16 if src == "mxfp4" else 32
             expected_shape = list(weight.shape[:-1]) + [math.ceil(weight.shape[-1] / group)]
             e8m0_dtypes = (torch.uint8, torch.int8, getattr(torch, "float8_e8m0fnu", None))
             if scale.dtype not in e8m0_dtypes or list(scale.shape) != expected_shape:
                 raise ValueError(
-                    f"[passthrough] {scale_name}: expected e8m0 scale with shape "
+                    f"[passthrough] {keys[1]}: expected e8m0 scale with shape "
                     f"{expected_shape}, got {scale.dtype} {list(scale.shape)}"
                 )
-        elif (scale.dim() != weight.dim() or scale.shape[:-2] != weight.shape[:-2]
-              or any(s <= 0 or s > w for s, w in zip(scale.shape[-2:], weight.shape[-2:]))):
-            raise ValueError(
-                f"[passthrough] {scale_name}: incompatible fp8 block scale shape "
-                f"{list(scale.shape)} for {list(weight.shape)}"
-            )
-        if src == "mxfp4":
-            # Reinterpret storage bytes to match MXFP4 output; do not convert values.
-            weight = weight.view(torch.uint8)
-            scale = scale.view(torch.uint8)
-        return [(out_base, weight), (_quant_scale_name(op), scale)]
+        elif src == "fp8_block":
+            if (scale.dim() != weight.dim() or scale.shape[:-2] != weight.shape[:-2]
+                    or any(s <= 0 or s > w for s, w in zip(scale.shape[-2:], weight.shape[-2:]))):
+                raise ValueError(
+                    f"[passthrough] {keys[1]}: incompatible fp8 block scale shape "
+                    f"{list(scale.shape)} for {list(weight.shape)}"
+                )
+        elif src == "nvfp4":
+            # weight is nibble-packed (K/2 columns), but scales group the logical K by 16.
+            expected_shape = list(weight.shape[:-1]) + [math.ceil(weight.shape[-1] * 2 / 16)]
+            container_ok = (scale.is_floating_point()
+                            or scale.dtype in (torch.uint8, torch.int8))
+            if not container_ok or list(scale.shape) != expected_shape:
+                raise ValueError(
+                    f"[passthrough] {keys[1]}: expected FP8 E4M3 scale with shape "
+                    f"{expected_shape}, got {scale.dtype} {list(scale.shape)}"
+                )
+            # Locate the global scale by its semantic name, not by position.
+            global_key = next(key for key in keys
+                              if key.endswith(("_global_scale", "_scale_2")))
+            global_scale = dict(produced)[global_key]
+            if global_scale.numel() != 1 or not global_scale.is_floating_point():
+                raise ValueError(
+                    f"[passthrough] {global_key}: expected a scalar float global "
+                    f"scale, got {global_scale.dtype} {list(global_scale.shape)}"
+                )
+        elif src == "int4":
+            if not scale.is_floating_point() or scale.dim() != weight.dim():
+                raise ValueError(
+                    f"[passthrough] {keys[1]}: expected a float scale with rank "
+                    f"{weight.dim()}, got {scale.dtype} {list(scale.shape)}"
+                )
+            if len(produced) > 2:
+                shape_t = produced[2][1]
+                # One [2] shape for 2D sources; 3D fused experts may store [E, 2].
+                shape_ok = (shape_t.numel() == 2
+                            or (weight.dim() == 3 and shape_t.dim() == 2
+                                and shape_t.shape[-1] == 2))
+                if not shape_ok or shape_t.dtype not in (torch.int64, torch.int32):
+                    raise ValueError(
+                        f"[passthrough] {keys[2]}: expected an integer weight_shape "
+                        f"with 2 elements, got {shape_t.dtype} {list(shape_t.shape)}"
+                    )
+        return produced
 
     if kind == "quant":
         _, out_base, scheme = op[:3]
@@ -532,7 +649,7 @@ def _generic_process_tensor(
     if on_plan is not None:
         on_plan(name, plan, ctx)
     if isinstance(weight, LazyWeight):
-        if len(plan.ops) == 1 and plan.ops[0][0] in ("copy", "passthrough_quant"):
+        if len(plan.ops) == 1 and plan.ops[0][0] == "passthrough":
             weight = ctx.get_tensor_cpu(name)
         else:
             produced = _stream_row_wise_quant(ctx, name, weight, plan)
@@ -554,11 +671,10 @@ def _generic_process_tensor(
         if verify_fn is not None:
             # Verification must not mutate outputs or abort quantization, even on sidecar I/O failure.
             try:
+                verify_kwargs = {}
                 if verify_accepts_search:
-                    verify_fn(op, weight, produced, ctx, file_name, name,
-                              search=(plan.meta or {}).get("search"))
-                else:
-                    verify_fn(op, weight, produced, ctx, file_name, name)
+                    verify_kwargs["search"] = (plan.meta or {}).get("search")
+                verify_fn(op, weight, produced, ctx, file_name, name, **verify_kwargs)
             except Exception:
                 logger.exception("[verify] verify_fn failed; skipping verification")
         out.extend(produced)

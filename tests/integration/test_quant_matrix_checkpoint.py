@@ -20,10 +20,8 @@ DST_KINDS = ("bf16", "W8A8", "FP8_DYNAMIC", "FP8_BLOCK", "MXFP4", "MXFP8",
 # MXFP8/NVFP4 destination encoding is pure torch and stays CPU-testable.
 _DEVICE_SRCS = frozenset({"fp8_block", "mxfp4", "mxfp8"})
 _DEVICE_DSTS = frozenset({"MXFP4"})
-# `dst: passthrough` copies weight bytes plus exactly one scale tensor, so sources whose
-# auxiliary metadata cannot be expressed that way (nvfp4 needs a local + a global scale,
-# int4 needs a groupwise bf16 scale whose group_size lives in the recipe) are rejected.
-_PASSTHROUGH_SRCS = frozenset({"bf16", "fp8_block", "mxfp4", "mxfp8"})
+# Passthrough copies weight bytes plus every companion tensor the source format stores.
+_PASSTHROUGH_SRCS = frozenset({"bf16", "fp8_block", "int4", "mxfp4", "mxfp8", "nvfp4"})
 
 _COMPRESSED = {
     "W8A8": ("int-quantized", 8, "int", "channel"),
@@ -81,6 +79,12 @@ def _writer(dst):
     if dst == "acext_int4":
         # No compressed-tensors preset claims 4-bit channelwise; the caller owns the config.
         return {"config_writer": "none", "primary_scheme": None, "verify": "bound"}
+    if dst == "passthrough":
+        # Config is the untouched source; verification still applies byte equality.
+        return {"config_writer": "none", "primary_scheme": None, "verify": "bound"}
+    if dst == "bf16":
+        # Cast ops are checked for exact bytes, so enable verification too.
+        return {"config_writer": "none", "primary_scheme": None, "verify": "bound"}
     return {"config_writer": "none", "primary_scheme": None, "verify": "off"}
 
 
@@ -119,7 +123,12 @@ def _assert_bound_check(case, scheme, status):
     assert report["violation_shards"] == 0
     assert report["error_rows"] == 0
     assert report["cross_check"]["rows_match"] is True
-    assert report["by_scheme_status"] == {f"{scheme}|{status}": 1}
+    expected = {f"{scheme}|{status}": 1}
+    if scheme == "passthrough_bf16":
+        expected[f"{scheme}|{status}"] = 3  # weight + 2 fallback copies
+    else:
+        expected["passthrough_bf16|ok"] = 2  # fallback copies are byte-verified too
+    assert report["by_scheme_status"] == expected
 
 
 @pytest.mark.parametrize("src,dst", _matrix())
@@ -149,14 +158,25 @@ def test_supported_dequant_quant_matrix(checkpoint_factory, build_conversion, re
         if src == "bf16":
             assert set(tensors) == copies | {"x.weight"}
             assert torch.equal(_bytes(tensors["x.weight"]), _bytes(source.raw))
+            _assert_bound_check(case, "passthrough_bf16", "ok")
+        elif src in ("nvfp4", "int4"):
+            # Multi-tensor metadata is copied verbatim, names included.
+            assert set(tensors) == copies | {source.name, *source.scales}
+            assert torch.equal(_bytes(tensors[source.name]), _bytes(source.raw))
+            for key, stored in source.scales.items():
+                assert tensors[key].dtype == stored.dtype
+                assert torch.equal(_bytes(tensors[key]), _bytes(stored))
+            _assert_bound_check(case, f"passthrough_{src}", "ok")
         else:
-            assert set(tensors) == copies | {"x.weight", "x.weight_scale"}
-            scale, = source.scales.values()
-            weight = source.raw.view(torch.uint8) if src == "mxfp4" else source.raw
-            stored = scale.view(torch.uint8) if src == "mxfp4" else scale
-            assert torch.equal(_bytes(tensors["x.weight"]), _bytes(weight))
-            assert tensors["x.weight_scale"].dtype == stored.dtype
-            assert torch.equal(_bytes(tensors["x.weight_scale"]), _bytes(stored))
+            # Single-scale sources are verbatim too: weight and scale keep source keys.
+            assert set(tensors) == copies | {source.name, *source.scales}
+            weight = source.raw
+            assert torch.equal(_bytes(tensors[source.name]), _bytes(weight))
+            for key, scale in source.scales.items():
+                stored = scale
+                assert tensors[key].dtype == stored.dtype
+                assert torch.equal(_bytes(tensors[key]), _bytes(stored))
+            _assert_bound_check(case, f"passthrough_{src}", "ok")
         return
 
     if dst == "bf16":
@@ -277,10 +297,9 @@ def test_fp8_channel_mse_two_stage_end_to_end(checkpoint_factory, build_conversi
 def test_matrix_covers_every_engine_kind():
     """Fail loudly when the engine learns a format the matrix above does not exercise."""
     from qlean.modifiers_engine._runtime.region_router import DST_KINDS as ENGINE_DSTS
-    from qlean.modifiers_engine._runtime.region_router import PASSTHROUGH_SRCS as ENGINE_PT
     from qlean.modifiers_engine._runtime.region_router import SRC_KINDS as ENGINE_SRCS
 
     assert set(SRC_KINDS) == set(ENGINE_SRCS)
     assert set(DST_KINDS) == set(ENGINE_DSTS)
-    # Widening passthrough to nvfp4/int4 means the matrix owes those cells.
-    assert _PASSTHROUGH_SRCS == set(ENGINE_PT)
+    # Passthrough accepts every source kind, so the matrix covers all of them.
+    assert _PASSTHROUGH_SRCS == set(ENGINE_SRCS)

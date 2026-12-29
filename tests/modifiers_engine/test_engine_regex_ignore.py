@@ -127,6 +127,8 @@ def test_prepared_matcher_preserves_regex_order_and_when(name, has_scale):
         {"name": "regex_cond", "match": r"re:model\.layers\.\d+\.self_attn\..*", "src": "fp8_block",
          "dst": "FP8_DYNAMIC", "when": "has_source_scale"},
         {"name": "regex_ignore", "match": ["re:.*lm_head", "re:.*experts$"], "dst": "bf16"},
+        # Fused expert weights with scales must not fall through to a silent copy.
+        {"name": "fused_expert", "match": r"re:.*experts\.gate_up_proj$", "dst": "bf16"},
         {"name": "glob", "match": "*.weight", "dst": "W8A8"},
         {"name": "fallback", "match": "*"},
     ]
