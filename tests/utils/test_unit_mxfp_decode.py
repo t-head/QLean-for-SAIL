@@ -50,6 +50,48 @@ def test_e8m0_powers_are_decoded_exactly(tensor_factory):
     torch.testing.assert_close(_e8m0_to_float32(exponents), expected, rtol=0, atol=0)
 
 
+def test_e8m0_decodes_minimum_and_nan_sentinel():
+    import torch
+    from qlean.utils.bound_check import _e8m0_to_float32
+
+    decoded = _e8m0_to_float32(torch.tensor([0x00, 0x01, 0xFF], dtype=torch.uint8))
+    assert decoded[0].item() == 2.0 ** -127
+    assert decoded[1].item() == 2.0 ** -126
+    assert torch.isnan(decoded[2])
+
+
+def test_offline_fp4_decode_preserves_minimum_e8m0():
+    import torch
+    from qlean.utils.checkpoints_compare import dequantize_mxfp4
+
+    packed = torch.tensor([[0x07] + [0] * 15], dtype=torch.uint8)
+    scale = torch.zeros((1, 1), dtype=torch.uint8)
+    expected = torch.zeros((1, 32), dtype=torch.float32)
+    expected[0, 0] = 6.0 * 2.0 ** -127
+    torch.testing.assert_close(dequantize_mxfp4(packed, scale), expected, rtol=0, atol=0)
+
+
+def test_mxfp8_decode_rejects_non_fp8_payload():
+    import torch
+    from qlean.utils.bound_check import dequantize_mxfp8
+
+    weight = torch.full((1, 32), 126, dtype=torch.uint8)
+    scale = torch.full((1, 1), 127, dtype=torch.uint8)
+    with pytest.raises(TypeError, match="weight dtype=torch.float8_e4m3fn"):
+        dequantize_mxfp8(weight, scale)
+
+
+@pytest.mark.parametrize("scale_shape", [(1, 1), (2, 2), (3, 1)])
+def test_mxfp8_decode_rejects_broadcast_or_mismatched_scale_shapes(scale_shape):
+    import torch
+    from qlean.utils.bound_check import dequantize_mxfp8
+
+    weight = torch.zeros((2, 32), dtype=torch.float8_e4m3fn)
+    scale = torch.full(scale_shape, 127, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="scale shape.*expected.*2, 1"):
+        dequantize_mxfp8(weight, scale)
+
+
 @pytest.mark.parametrize("scale_kind, bad_part", [
     ("e8m0", "weight"), ("e8m0", "scale"),
     ("float32", "weight"), ("float32", "scale"),

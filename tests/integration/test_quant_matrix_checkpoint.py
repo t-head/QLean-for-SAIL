@@ -13,10 +13,11 @@ import pytest
 pytestmark = pytest.mark.integration
 
 SRC_KINDS = ("bf16", "fp8_block", "nvfp4", "int4", "mxfp4", "mxfp8")
-DST_KINDS = ("bf16", "W8A8", "FP8_DYNAMIC", "FP8_BLOCK", "MXFP4", "NVFP4",
-             "acext_int4", "passthrough")
+DST_KINDS = ("bf16", "W8A8", "FP8_DYNAMIC", "FP8_BLOCK", "MXFP4", "MXFP8",
+             "NVFP4", "acext_int4", "passthrough")
 
-# The block/MX dequantizers and the MXFP4 encoder are Triton kernels; they need a device.
+# Block/MX source dequantizers and the MXFP4 encoder are Triton kernels.
+# MXFP8/NVFP4 destination encoding is pure torch and stays CPU-testable.
 _DEVICE_SRCS = frozenset({"fp8_block", "mxfp4", "mxfp8"})
 _DEVICE_DSTS = frozenset({"MXFP4"})
 # `dst: passthrough` copies weight bytes plus exactly one scale tensor, so sources whose
@@ -29,6 +30,7 @@ _COMPRESSED = {
     "FP8_DYNAMIC": ("float-quantized", 8, "float", "channel"),
     "FP8_BLOCK": ("float-quantized", 8, "float", "block"),
     "MXFP4": ("mxfp4-pack-quantized", 4, "float", "group"),
+    "MXFP8": ("mxfp8-quantized", 8, "float", "group"),
     "NVFP4": ("nvfp4-pack-quantized", 4, "float", "tensor_group"),
 }
 
@@ -63,6 +65,9 @@ def _layout(dst, rows, cols):
                 (math.ceil(rows / 128), math.ceil(cols / 128)))
     if dst == "MXFP4":
         return (torch.uint8, (rows, math.ceil(cols / 2)),
+                torch.uint8, (rows, math.ceil(cols / 32)))
+    if dst == "MXFP8":
+        return (torch.float8_e4m3fn, (rows, cols),
                 torch.uint8, (rows, math.ceil(cols / 32)))
     if dst == "acext_int4":
         return torch.int8, (rows, cols // 2), torch.float32, (rows, 1)

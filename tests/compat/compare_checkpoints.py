@@ -545,7 +545,7 @@ def _verify_expectations(expected, entries, hidden_size, *, source_format=None):
 
 
 # Only list the bound implementations this repository has; a missing FP8_BLOCK must not relax the audit into passing.
-_VERIFY_MODES = {"W8A8": "int8", "FP8_DYNAMIC": "fp8", "MXFP4": "mxfp4"}
+_VERIFY_MODES = {"W8A8": "int8", "FP8_DYNAMIC": "fp8", "MXFP4": "mxfp4", "MXFP8": "mxfp8"}
 
 
 def _empty_output_shard(directory, shard) -> bool:

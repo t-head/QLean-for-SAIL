@@ -29,7 +29,7 @@ HEADER = ["tensor_name", "out_name", "op_kind", "scheme", "quant_mode", "numel",
           "violations", "boundary", "max_over_ratio", "status", "detail"]
 SUMMARY = ["scheme", "tensors", "ok", "violation", "skipped", "error", "total_violations",
            "total_boundary", "worst_max_over_ratio", "worst_tensor", "worst_shard"]
-MODES = {"W8A8": "int8", "FP8_DYNAMIC": "fp8", "MXFP4": "mxfp4"}
+MODES = {"W8A8": "int8", "FP8_DYNAMIC": "fp8", "MXFP4": "mxfp4", "MXFP8": "mxfp8"}
 
 
 def load_compare():

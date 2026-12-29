@@ -165,7 +165,8 @@ def test_upcast_scale_extremes_saturate_and_nan(dtype_name):
     scales = torch.tensor([[0], [127], [254], [255]], dtype=torch.uint8, device="cuda")
     actual = upcast_from_mxfp(raw, scales, dtype, -1)
     maximum = torch.finfo(dtype).max
-    expected = torch.tensor([[0.0, -0.0] * 16, [6, -6] * 16,
+    minimum = torch.tensor(2.0 ** -127, dtype=dtype).item()
+    expected = torch.tensor([[6 * minimum, -6 * minimum] * 16, [6, -6] * 16,
                              [maximum, -maximum] * 16], dtype=dtype, device="cuda")
     torch.testing.assert_close(actual[:3], expected, rtol=0, atol=0)
     assert torch.isnan(actual[3]).all()

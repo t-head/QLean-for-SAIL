@@ -85,6 +85,20 @@ def test_chunked_counts_match_handwritten_result(tensor_factory, monkeypatch, ch
     assert result == {"violations": 2, "nonfinite": 0, "boundary": 0, "max_over_ratio": 4.0}
 
 
+def test_chunked_verify_rejects_padded_reconstruction():
+    import torch
+    from qlean.modifiers_engine._runtime import verify
+
+    reference = torch.zeros(1, 34)
+    scales = torch.zeros(1, 2, dtype=torch.uint8)
+
+    def dequant_with_padding(weight, scale):
+        return torch.zeros(weight.shape[0], 64)
+
+    with pytest.raises(ValueError, match="dequantized shape.*64.*reference shape.*34"):
+        verify._bound_check_chunked(reference, reference, scales, "mxfp8", dequant_with_padding)
+
+
 @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf")],
                          ids=["nan", "positive-inf", "negative-inf"])
 @pytest.mark.parametrize("in_reference", [False, True], ids=["reconstruction", "reference"])
@@ -154,6 +168,98 @@ def test_chunked_nonfinite_counts_preserve_finite_worst_ratio(monkeypatch, inval
                                          dequantize_int8_per_channel)
 
     assert result == {"violations": 3, "nonfinite": 2, "boundary": 0, "max_over_ratio": 2.0}
+
+
+def test_mxfp8_bound_uses_e4m3_range(tensor_factory):
+    import torch
+    from qlean.utils.bound_check import compute_bound_check
+
+    weight = tensor_factory((1, 34), pattern="zeros")
+    weight[0, 0], weight[0, 32] = 48, 96
+    result, bound = compute_bound_check(weight, weight.clone(), 16.0, quant_mode="mxfp8",
+                                        return_bound=True, skip_tail_stats=True)
+    # E8M0 scale = 2^ceil(log2(group_max/448)): 48 -> 0.125, 96 -> 0.25.
+    expected = torch.tensor([[2.0] * 32 + [4.0] * 2], dtype=torch.float32)
+    torch.testing.assert_close(bound, expected, rtol=0, atol=0)
+    assert result["violations"] == result["boundary"] == 0
+    assert result["max_over_ratio"] == 0.0
+
+
+@pytest.mark.parametrize("peak, expected_scale", [
+    (0.0, 2.0 ** -127),
+    (448.0 * 2.0 ** -127, 2.0 ** -127),
+    (448.0 * 2.0 ** -60, 2.0 ** -60),
+    (448.0 * 2.0 ** -55, 2.0 ** -55),
+], ids=["zero", "minimum-e8m0", "below-ratio-floor", "tiny-nonzero"])
+def test_mxfp8_bound_matches_encoder_for_tiny_groups(peak, expected_scale):
+    import torch
+    from qlean.utils.bound_check import compute_bound_check
+
+    weight = torch.zeros(1, 32)
+    weight[0, 0] = peak
+    result, bound = compute_bound_check(
+        weight, torch.zeros_like(weight), 16.0, quant_mode="mxfp8",
+        return_bound=True, skip_tail_stats=True,
+    )
+
+    torch.testing.assert_close(
+        bound, torch.full_like(weight, 16.0 * expected_scale), rtol=0, atol=0)
+    assert result["violations"] == int(peak != 0.0)
+    assert result["max_over_ratio"] == (28.0 if peak else 0.0)
+
+
+def test_mxfp8_byte_zero_scale_checks_payload_against_e8m0_floor():
+    import torch
+    from qlean.utils.bound_check import compute_bound_check, dequantize_mxfp8
+
+    reference = torch.zeros(1, 32)
+    raw = torch.zeros((1, 32), dtype=torch.uint8)
+    raw[0, 0] = 0x7E  # 448 in E4M3FN
+    codes = raw.view(torch.float8_e4m3fn)
+    scales = torch.zeros((1, 1), dtype=torch.uint8)
+    reconstructed = dequantize_mxfp8(codes, scales)
+    assert reconstructed[0, 0].item() == 448.0 * 2.0 ** -127
+
+    result = compute_bound_check(
+        reference, reconstructed, 16.0, quant_mode="mxfp8", skip_tail_stats=True,
+    )
+    assert result["violations"] == 1
+    assert result["max_over_ratio"] == 28.0
+
+
+@pytest.mark.parametrize("damage", [None, "payload", "scale"])
+def test_mxfp8_dequant_saturates_finite_products_but_rejects_invalid_codes(damage):
+    import torch
+    from qlean.utils.bound_check import compute_bound_check, dequantize_mxfp8
+
+    reference = torch.full((1, 32), torch.finfo(torch.float32).max)
+    raw = torch.full((1, 32), 0x78, dtype=torch.uint8)  # 256 in E4M3FN
+    scales = torch.full((1, 1), 247, dtype=torch.uint8)  # 2**120
+    if damage == "payload":
+        raw[0, 0] = 0x7F  # E4M3FN NaN
+    elif damage == "scale":
+        scales.fill_(0xFF)  # E8M0 NaN
+    reconstructed = dequantize_mxfp8(raw.view(torch.float8_e4m3fn), scales)
+
+    if damage is None:
+        torch.testing.assert_close(reconstructed, reference, rtol=0, atol=0)
+    result = compute_bound_check(
+        reference, reconstructed, 16.0, quant_mode="mxfp8", skip_tail_stats=True,
+    )
+    expected_nonfinite = {None: 0, "payload": 1, "scale": 32}[damage]
+    assert result["violations"] == result["nonfinite"] == expected_nonfinite
+    assert result["max_over_ratio"] == (-1.0 if damage == "scale" else 0.0)
+
+
+def test_score_bound_handles_zero_bounds_without_a_denominator_floor():
+    import torch
+    from qlean.utils.bound_check import _score_bound
+
+    exact = _score_bound(torch.zeros(1), torch.zeros(1), skip_tail_stats=True)
+    assert exact["violations"] == 0 and exact["max_over_ratio"] == 0.0
+    violation = _score_bound(torch.ones(1), torch.zeros(1), skip_tail_stats=True)
+    assert violation["violations"] == 1
+    assert violation["max_over_ratio"] == float("inf")
 
 
 def test_nvfp4_bound_allows_clipping_and_catches_wrong_codes():
