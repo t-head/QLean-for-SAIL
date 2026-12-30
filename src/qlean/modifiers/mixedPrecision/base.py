@@ -484,18 +484,23 @@ class mixedPrecisionModifier(QuantizationMixin, Modifier):
 
     def on_initialize(self, state, *args, **kwargs):
         logger.info("mix: on_initialize")
-        # Fail fast before quantization: backfill needs --mix_path distinct from --save_path
+        # Fail fast before quantization: the mixed model is assembled from the source model
+        # and --save_path into --mix_path, so the three directories must not overlap.
         if state.mix_path is None:
             raise ValueError(
                 "mixedPrecisionModifier requires --mix_path: --save_path holds the fully-quantized "
                 "model, while --mix_path is a separate directory for the mixed model (selected "
                 "layers copied from the source model). Remove this modifier if no mixed model is needed."
             )
-        if os.path.abspath(state.mix_path) == os.path.abspath(state.save_path):
-            raise ValueError(
-                "--mix_path must differ from --save_path: --save_path holds the fully-quantized model "
-                "and --mix_path the mixed model."
-            )
+        mix = os.path.realpath(state.mix_path)
+        for label, path in (("--model_path", state.model.path), ("--save_path", state.save_path)):
+            other = os.path.realpath(path)
+            if os.path.commonpath([mix, other]) in (mix, other):
+                raise ValueError(
+                    f"--mix_path must not overlap {label}: the mixed model is assembled from the "
+                    "source model and --save_path into --mix_path, and overlapping directories "
+                    "would overwrite their files."
+                )
         self.initialized_ = True
 
     def on_start(self, state, *args, **kwargs):
