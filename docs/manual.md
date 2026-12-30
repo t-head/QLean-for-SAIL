@@ -193,6 +193,25 @@ qlean --model_name ZhipuAI/GLM-5.3-Flash \
       --recipe /path/to/recipe.yaml
 ```
 
+### Keeping Whole Layers Unquantized with `mixedPrecisionModifier`
+
+`mixedPrecisionModifier` is a post-processing step that runs at the end of a recipe, after quantization. It builds the mixed model in `--mix_path`: the layers listed under `layers` come from the source model in `--model_path`, everything else from the quantized model in `--save_path`. It then records the layer numbers taken from the source in `quantization_config.mix_layer`. It runs no quantization itself, so it does not depend on which modifier produced the quantized layers.
+
+A recipe with `mixedPrecisionModifier` needs both `--save_path` and `--mix_path`, and the two must differ. Each holds one model:
+
+- `--save_path` holds the fully quantized model, with `qlean_config.json` like any other output.
+- `--mix_path` holds the mixed model and has no `qlean_config.json`.
+
+The built-in recipe for `Qwen/Qwen3-235B-A22B` uses `mixedPrecisionModifier` with `layers: ['88', '89', '92-93']`, so those four layers stay in the source precision. By default the quantization step of that recipe runs the legacy implementation; with `--legacy-backend engine` it runs on the engine and `mixedPrecisionModifier` stays unchanged. Both backends produce identical tensors in both directories.
+
+```bash
+qlean --model_name Qwen/Qwen3-235B-A22B \
+      --model_path /path/to/Qwen3-235B-A22B \
+      --save_path /path/to/Qwen3-235B-A22B-W8A8 \
+      --mix_path /path/to/Qwen3-235B-A22B-W8A8-mixed \
+      --legacy-backend engine
+```
+
 ## Checking What Ran
 
 The log prints a routing report after each run:
