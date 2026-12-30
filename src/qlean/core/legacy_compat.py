@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Explicit legacy interface compatibility layer for CLI/YAML; it outputs a standard recipe and never calls the legacy lifecycle."""
+"""Translate legacy CLI/YAML quantization stages without invoking legacy lifecycle hooks."""
 
 from copy import deepcopy
 import logging
@@ -91,6 +91,7 @@ def translate_legacy_recipe(recipe, model_path, *, route=None):
     fp8_dequant = chain == ["dequantModifier"]
     nvfp4_chain = chain == ["nvfp4DequantModifier", "nvfp4BasedMxfp4Day0Modifier"]
     nvfp4_dequant = chain == ["nvfp4DequantModifier"]
+    mixed_chain = chain == ["generalDay0Modifier", "mixedPrecisionModifier"]
     migrated = _MIGRATED_CHAINS.get(tuple(chain))
     if migrated is not None:
         raise ValueError(
@@ -102,13 +103,14 @@ def translate_legacy_recipe(recipe, model_path, *, route=None):
         )
     if (chain != ["generalDay0Modifier"] and not int4_chain and not fp8_chain
             and not fp8_general_chain and not fp8_dequant and not nvfp4_chain
-            and not nvfp4_dequant
+            and not nvfp4_dequant and not mixed_chain
             or len({(stage, group) for stage, group, _, _ in blocks}) != 1):
         raise ValueError(
             f"legacy compatibility does not support chain {chain!r}; only a single "
-            "generalDay0Modifier, int4DequantModifier + generalDay0Modifier, a single "
-            "dequantModifier, dequantModifier + fp8BasedDay0Modifier, dequantModifier + "
-            "generalDay0Modifier, a single nvfp4DequantModifier or nvfp4DequantModifier + "
+            "generalDay0Modifier, generalDay0Modifier + mixedPrecisionModifier, "
+            "int4DequantModifier + generalDay0Modifier, a single dequantModifier, "
+            "dequantModifier + fp8BasedDay0Modifier, dequantModifier + generalDay0Modifier, "
+            "a single nvfp4DequantModifier or nvfp4DequantModifier + "
             "nvfp4BasedMxfp4Day0Modifier within one stage/group is supported; "
             "it does not fall back to the legacy engine"
         )
@@ -116,7 +118,9 @@ def translate_legacy_recipe(recipe, model_path, *, route=None):
     params = {} if params is None else params
     quant_params = (blocks[-1][3] if blocks[-1][3] is not None else {})
     try:
-        if int4_chain:
+        if mixed_chain:
+            engine, details = general_quant_rule(params)
+        elif int4_chain:
             engine, details = int4_general_chain_rule(params, quant_params)
         elif fp8_chain:
             engine, details = fp8_quant_chain_rule(params, quant_params)
@@ -131,7 +135,10 @@ def translate_legacy_recipe(recipe, model_path, *, route=None):
     except (ValueError, OSError) as exc:
         raise ValueError(f"{stage}.{group}.{name}: {exc}") from exc
     result = deepcopy(expanded)
-    result[stage][group] = {ENGINE: engine}
+    translated = {ENGINE: engine}
+    if mixed_chain:
+        translated["mixedPrecisionModifier"] = deepcopy(blocks[1][3])
+    result[stage][group] = translated
     details.update(
         version=1, backend="engine", stage=stage, group=group,
         chain=list(chain),
@@ -140,7 +147,18 @@ def translate_legacy_recipe(recipe, model_path, *, route=None):
         original_recipe=deepcopy(recipe), expanded_recipe=expanded,
         parameter_sources={key: "recipe" for key in params},
     )
-    if int4_chain or fp8_chain or fp8_general_chain or nvfp4_chain or nvfp4_dequant:
+    if mixed_chain:
+        general_sources = {key: "recipe" for key in params}
+        if "ignore" not in params:
+            general_sources["ignore"] = "legacy_default"
+        mixed_values = blocks[1][3] if isinstance(blocks[1][3], dict) else {}
+        details["parameter_sources"] = {
+            "generalDay0Modifier": general_sources,
+            "mixedPrecisionModifier": {key: "recipe" for key in mixed_values},
+        }
+        details["retained_modifiers"] = ["mixedPrecisionModifier"]
+        details["output_contract"] = {"kind": "mixed_precision_legacy_postprocess"}
+    elif int4_chain or fp8_chain or fp8_general_chain or nvfp4_chain or nvfp4_dequant:
         stages = [(name, params if index == 0 else quant_params)
                   for index, name in enumerate(chain)]
         details["parameter_sources"] = {

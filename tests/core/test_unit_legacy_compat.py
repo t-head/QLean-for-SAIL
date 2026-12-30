@@ -8,6 +8,7 @@
 from copy import deepcopy
 import fnmatch
 import json
+from pathlib import Path
 import sys
 
 import pytest
@@ -177,7 +178,6 @@ def test_missing_scheme_is_not_invented(recipe):
 
 @pytest.mark.parametrize("chain", [
     ["fp8BasedDay0Modifier", "dequantModifier"],
-    ["generalDay0Modifier", "mixedPrecisionModifier"],
     ["mixedPrecisionModifier", "generalDay0Modifier"],
     ["generalDay0Modifier", "GeneralQuantEngineModifier"],
 ])
@@ -436,6 +436,87 @@ def test_default_backend_is_legacy_and_explicit_engine_translates(
     args.legacy_backend = "legacy"
     _, meta = utils.get_modifiers_from_recipe("day0", args)
     assert factory_probe[-1] == "GeneralQuantEngineModifier" and "legacy_compat" not in meta
+
+
+@pytest.mark.parametrize("name", [
+    "Qwen3-235B-A22B-Instruct-2507",
+    "Qwen3-235B-A22B",
+    "Qwen3-Coder-480B-A35B-Instruct",
+    "Qwen3-VL-235B-A22B-Instruct",
+])
+def test_builtin_mixed_recipes_keep_postprocessor(name):
+    import yaml
+    from qlean.core.legacy_compat import translate_legacy_recipe
+
+    path = (Path(__file__).resolve().parents[2] / "src/qlean/configs/day0"
+            / f"{name}.yaml")
+    recipe = yaml.safe_load(path.read_text())
+    result, record = translate_legacy_recipe(
+        recipe, "/not/a/model", route=("BF16", "INT8_W8A8"))
+    original = recipe["quant_stage"]["quant_modifiers"]["mixedPrecisionModifier"]
+    modifiers = result["quant_stage"]["quant_modifiers"]
+    assert list(modifiers) == ["GeneralQuantEngineModifier", "mixedPrecisionModifier"]
+    assert modifiers["GeneralQuantEngineModifier"]["primary_scheme"] == "W8A8"
+    assert modifiers["mixedPrecisionModifier"] == original
+    assert record["retained_modifiers"] == ["mixedPrecisionModifier"]
+
+
+def test_engine_keeps_mixed_postprocessor(source, tmp_path, factory_probe):
+    from qlean.args import ModelArguments
+    from qlean.core import utils
+
+    mixed = {"layers": ["0-1"], "num_layers": 2, "ifDebug": False}
+    path = tmp_path / "mixed.yaml"
+    path.write_text(json.dumps({"quant_stage": {"quant_modifiers": {
+        "generalDay0Modifier": {"scheme": "W8A8", "ignore": []},
+        "mixedPrecisionModifier": mixed,
+    }}}))
+    args = ModelArguments(
+        "Toy", str(source), str(tmp_path / "out"), recipe=str(path),
+        mix_path=str(tmp_path / "mix"), legacy_backend="engine",
+    )
+    mods, meta = utils.get_modifiers_from_recipe("day0", args)
+
+    assert factory_probe == ["GeneralQuantEngineModifier", "mixedPrecisionModifier"]
+    assert mods[0].params["primary_scheme"] == "W8A8"
+    assert mods[1].params == {**mixed, "stage": "quant", "group": "quant"}
+    record = meta["legacy_compat"]
+    assert record["chain"] == ["generalDay0Modifier", "mixedPrecisionModifier"]
+    assert record["retained_modifiers"] == ["mixedPrecisionModifier"]
+    assert record["output_contract"] == {"kind": "mixed_precision_legacy_postprocess"}
+    assert record["effective_recipe"]["quant_stage"]["quant_modifiers"][
+        "mixedPrecisionModifier"] == mixed
+    assert record["parameter_sources"] == {
+        "generalDay0Modifier": {"scheme": "recipe", "ignore": "recipe"},
+        "mixedPrecisionModifier": {key: "recipe" for key in mixed},
+    }
+
+
+def test_auto_engine_keeps_mixed_postprocessor(
+        source, tmp_path, monkeypatch, factory_probe):
+    from qlean.args import ModelArguments
+    from qlean.core import utils
+
+    path = tmp_path / "Toy.yaml"
+    path.write_text(json.dumps({"quant_stage": {"quant_modifiers": {
+        "generalDay0Modifier": {"scheme": "W8A8", "ignore": []},
+        "mixedPrecisionModifier": {"layers": ["0"], "num_layers": 2},
+    }}}))
+    monkeypatch.setattr(utils, "resolve_recipe", lambda *args: path)
+    args = ModelArguments(
+        "Toy", str(source), str(tmp_path / "out"), input_format="BF16",
+        output_format="INT8_W8A8", mix_path=str(tmp_path / "mix"),
+        legacy_backend="engine",
+    )
+    mods, meta = utils.get_modifiers_from_recipe("day0", args)
+
+    assert factory_probe == ["GeneralQuantEngineModifier", "mixedPrecisionModifier"]
+    assert mods[0].params["primary_scheme"] == "W8A8"
+    record = meta["legacy_compat"]
+    assert record["entry"] == "automatic"
+    assert record["cli_overrides"] == {}
+    assert record["parameter_sources"]["generalDay0Modifier"]["scheme"] == "recipe"
+    assert record["retained_modifiers"] == ["mixedPrecisionModifier"]
 
 
 def test_default_legacy_keeps_mixed_recipe_on_old_modifiers(source, tmp_path, factory_probe):
@@ -1048,7 +1129,9 @@ def test_fp8_auto_route_preserves_empty_dequant_ignore(fp8_source, tmp_path, mon
         "legacy_fp8_weights", "fallback"]
 
 
-@pytest.mark.parametrize("kind", ["general", "fp8_chain", "nvfp4_chain"])
+@pytest.mark.parametrize("kind", [
+    "general", "fp8_chain", "nvfp4_chain", "mixed_precision_legacy_postprocess",
+])
 def test_quant_chain_finalize_keeps_engine_config(tmp_path, kind):
     from qlean.core import legacy_outputs
 

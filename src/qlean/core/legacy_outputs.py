@@ -11,7 +11,10 @@ import os
 from pathlib import Path
 import tempfile
 
-_LEGACY_KINDS = ("general", "fp8_chain", "fp8_dequant", "nvfp4_chain", "nvfp4_dequant")
+_LEGACY_KINDS = (
+    "general", "fp8_chain", "fp8_dequant", "nvfp4_chain", "nvfp4_dequant",
+    "mixed_precision_legacy_postprocess",
+)
 
 
 def _atomic_json(path, data, *, mode=None):
