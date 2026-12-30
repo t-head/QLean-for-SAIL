@@ -80,7 +80,8 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
     dequant_block_size: int = 128
     scale_naming: str = Field(
         default="underscore",
-        description="Output scale naming for all operators (quantization / identity / streaming): "
+        description="Output scale naming for quantizing/converting operators "
+                    "(passthrough keeps the original source keys and ignores this): "
                     "underscore=x.weight → x.weight_scale (default); "
                     "dot=x.weight → x.scale (module-level naming); "
                     "auto=follow the source scale naming (requires weight_map). Output weight keys normalize to "
@@ -176,16 +177,6 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
                     "dst=acext_int4"
                 )
         self._validate_passthrough_export()
-        wa_incompatible = [
-            r.get("name") for r in self.regions
-            if r.get("dst") in ("NVFP4", "MXFP8")
-        ]
-        if wa_incompatible and self._sglang_wa_enabled():
-            raise ValueError(
-                f"sglang_wa is not supported with NVFP4/MXFP8 regions {wa_incompatible} "
-                f"(sglang_wa={self.sglang_wa!r}; 'auto' enables it for an MXFP4 "
-                "destination or MXFP4 passthrough). Set sglang_wa: false"
-            )
         self.initialized_ = True
 
     def _validate_passthrough_export(self) -> None:
@@ -327,12 +318,10 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
         for region in self.regions:
             if is_passthrough(region):
                 src = effective_src(region)
-                storage = ("reinterpret weights/scales as uint8, keep bytes and layout"
-                           if src == "mxfp4" else "keep dtype and layout")
                 logger.info(
                     "[passthrough] region=%s src=%s: copy weights and scales on CPU, "
-                    "normalize key names, %s, no dequant or requant",
-                    region["name"], src, storage,
+                    "preserve source key names, dtype and layout, no dequant or requant",
+                    region["name"], src,
                 )
 
     def _write_config(self, config_file: str, stats: dict, expert_dtype_paths: list,
@@ -340,7 +329,7 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
         if self.config_writer == "none" and any(is_passthrough(r) for r in self.regions):
             logger.warning(
                 "config_writer=none: source config kept as-is, no scheme/ignore/expert_dtype "
-                "rewrite; caller must confirm it matches the normalized key names and other regions"
+                "rewrite; caller must confirm it matches the preserved source key names and other regions"
             )
             return
         # Ignore bf16 outputs so the config does not claim they were quantized.
@@ -402,21 +391,24 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
         )
 
     def _sglang_wa_enabled(self) -> bool:
+        # PPU legacy switch rewrites quantization_config to the mxfp4 flavor;
+        # without an MXFP4 destination or mxfp4 passthrough it is a no-op.
+        mxfp4_present = any(
+            r.get("dst") == "MXFP4"
+            or (is_passthrough(r) and effective_src(r) == "mxfp4")
+            for r in self.regions
+        )
         if isinstance(self.sglang_wa, str):
             if self.sglang_wa == "auto":
-                return any(
-                    r.get("dst") == "MXFP4"
-                    or (is_passthrough(r) and effective_src(r) == "mxfp4")
-                    for r in self.regions
-                )
+                return mxfp4_present
             lowered = self.sglang_wa.lower()
             if lowered in ("true", "false"):
-                return lowered == "true"
+                return lowered == "true" and mxfp4_present
             raise ValueError(
                 f"Invalid sglang_wa value: {self.sglang_wa!r}, "
                 f"allowed: 'auto' | true | false"
             )
-        return bool(self.sglang_wa)
+        return bool(self.sglang_wa) and mxfp4_present
 
     _DST_TO_EXPERT_DTYPE = {
         "W8A8": "int8",
@@ -426,6 +418,8 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
         "MXFP4": "fp4",
         "NVFP4": "fp4",
         "MXFP8": "fp8",
+        # Passthrough keeps the source format; int4 has no engine dst of its own.
+        "int4": "int4",
     }
 
     def _update_expert_dtype(self, config_file: str, paths: list) -> None:
@@ -439,7 +433,10 @@ class GeneralQuantEngineModifier(EngineModifierMixin, QuantizationMixin, Modifie
 
         dst = expert_region.get("dst")
         if is_passthrough(expert_region):
-            dst = {"mxfp4": "MXFP4", "bf16": "bf16"}.get(effective_src(expert_region))
+            dst = {
+                "mxfp4": "MXFP4", "mxfp8": "MXFP8", "nvfp4": "NVFP4",
+                "int4": "int4", "bf16": "bf16",
+            }.get(effective_src(expert_region))
         new_dtype = self._DST_TO_EXPERT_DTYPE.get(dst)
         if new_dtype is None and dst not in (None, "bf16"):
             return

@@ -79,7 +79,7 @@ def test_translation_matches_old_selection_and_does_not_mutate(source, recipe, s
     cfg = {"_regions": params["regions"], "hidden_size": 8}
     assert spec_plan_fn("model.proj.weight", [3, 8], cfg).ops[0][:3] == ("quant", "model.proj.weight", scheme)
     for name in ("lm_head.weight", "model.norm.weight", "model.proj.bias", "step"):
-        assert spec_plan_fn(name, [3, 8], cfg).ops[0][0] == "copy"
+        assert spec_plan_fn(name, [3, 8], cfg).ops[0][0] == "passthrough"
     assert recipe == before
     assert {p.name: p.read_bytes() for p in source.iterdir()} == snapshot
     params["regions"][0]["name"] = "changed"
@@ -273,7 +273,7 @@ def test_fused_expert_translation_matches_old_views_and_ignore(param, shape, hid
             assert tuple(expected.shape) == (rows, cols)
             offset += rows
     assert [n for op in plan.ops for n in op_output_names(op)] == expected_names
-    assert spec_plan_fn("kept.weight", [3, 8], cfg, matcher=matcher).ops == [("copy", "kept.weight")]
+    assert spec_plan_fn("kept.weight", [3, 8], cfg, matcher=matcher).ops == [("passthrough", "kept.weight", "bf16", ("kept.weight",))]
     path = tmp_path / "config.json"
     original = {"quantization_config": {"quant_method": "mxfp4" if scheme == "MXFP4" else "compressed-tensors"},
                 "text_config": {"quantization_config": {}}}
@@ -581,7 +581,7 @@ def test_nvfp4_both_chains_entry_plan_and_parameter_sources(nvfp4_source, tmp_pa
     cfg = {"_regions": params["regions"]}
     expected_op = "quant" if output_format == "MXFP4" else "cast"
     assert spec_plan_fn("model.proj.weight", [3, 16], cfg, weight_map).ops[0][0] == expected_op
-    assert spec_plan_fn("plain.weight", [3, 32], cfg, weight_map).ops == [("copy", "plain.weight")]
+    assert spec_plan_fn("plain.weight", [3, 32], cfg, weight_map).ops == [("passthrough", "plain.weight", "bf16", ("plain.weight",))]
     assert record["legacy_intermediate_dtype"] == "fp32"
     assert params["dequant_dtype"] == "bf16" and params["nvfp4_group_size"] == 16
     assert params["scale_naming"] == "underscore"
@@ -690,7 +690,7 @@ def test_fp8_pure_dequant_entry_and_plan_preserve_source_without_quant(fp8_sourc
     cfg = {"_regions": params["regions"]}
     assert spec_plan_fn("model.proj.weight", [129, 130], cfg, weight_map).ops == [
         ("cast", "model.proj.weight", "bf16")]
-    assert spec_plan_fn("z.weight", [2, 8], cfg, weight_map).ops == [("copy", "z.weight")]
+    assert spec_plan_fn("z.weight", [2, 8], cfg, weight_map).ops == [("passthrough", "z.weight", "bf16", ("z.weight",))]
     derived = derive_dequant_map(params["regions"])
     assert derived["re:.*"] == "fp8_block" and derived["*"] is None
     filter_key = derive_filter_source_key(params["regions"])
@@ -719,7 +719,7 @@ def test_pure_dequant_covers_scaled_tensors_without_weight_suffix(tmp_path):
     cfg = {"_regions": engine["regions"]}
     assert spec_plan_fn("model.layers.0.mlp.experts.gate_up_proj", [2, 129, 130], cfg, weight_map).ops == [
         ("cast", "model.layers.0.mlp.experts.gate_up_proj", "bf16")]
-    assert spec_plan_fn("model.norm.weight", [8], cfg, weight_map).ops == [("copy", "model.norm.weight")]
+    assert spec_plan_fn("model.norm.weight", [8], cfg, weight_map).ops == [("passthrough", "model.norm.weight", "bf16", ("model.norm.weight",))]
     derived = derive_dequant_map(engine["regions"])
     assert derived["re:.*"] == "fp8_block" and derived["*"] is None
     # Source inspection rejected the fused expert before the match was widened.
@@ -748,7 +748,7 @@ def test_fp8_chain_covers_scaled_tensors_without_weight_suffix(tmp_path):
     # A scaled tensor without a .weight suffix is requantized, not sent to the BF16 fallback.
     assert spec_plan_fn("model.mlp.experts.gate_up_proj", [129, 130], cfg, weight_map).ops == [
         ("quant", "model.mlp.experts.gate_up_proj", "W8A8", None)]
-    assert spec_plan_fn("model.norm.weight", [8], cfg, weight_map).ops == [("copy", "model.norm.weight")]
+    assert spec_plan_fn("model.norm.weight", [8], cfg, weight_map).ops == [("passthrough", "model.norm.weight", "bf16", ("model.norm.weight",))]
     derived = derive_dequant_map(engine["regions"])
     assert derived["re:.*"] == "fp8_block" and derived["*"] is None
     stats = inspect_source_regions(str(source), weight_map, engine["regions"])
@@ -801,8 +801,8 @@ def test_int4_general_chain_translation_and_plan(int4_source):
     assert spec_plan_fn("model.layers.0.mlp.experts.0.up_proj.weight_packed", [2, 4],
                         cfg, weight_map).ops[0][:3] == (
         "quant", "model.layers.0.mlp.experts.0.up_proj.weight", "W8A8")
-    assert spec_plan_fn("lm_head.weight", [2, 32], cfg, weight_map).ops == [("copy", "lm_head.weight")]
-    assert spec_plan_fn("model.norm.weight", [32], cfg, weight_map).ops == [("copy", "model.norm.weight")]
+    assert spec_plan_fn("lm_head.weight", [2, 32], cfg, weight_map).ops == [("passthrough", "lm_head.weight", "bf16", ("lm_head.weight",))]
+    assert spec_plan_fn("model.norm.weight", [32], cfg, weight_map).ops == [("passthrough", "model.norm.weight", "bf16", ("model.norm.weight",))]
     assert recipe == before
     assert snapshot == {p.name: p.read_bytes() for p in int4_source.iterdir()}
 
@@ -871,9 +871,9 @@ def test_fp8_general_chain_translation_and_plan(fp8_general_source):
     assert spec_plan_fn(attn, [2, 32], cfg, weight_map).ops == [("quant", attn, "FP8_DYNAMIC", None)]
     gate = "model.layers.0.block_sparse_moe.gate.weight"
     assert spec_plan_fn(gate, [2, 32], cfg, weight_map).ops == [("cast", gate, "bf16")]
-    assert spec_plan_fn("lm_head.weight", [2, 32], cfg, weight_map).ops == [("copy", "lm_head.weight")]
+    assert spec_plan_fn("lm_head.weight", [2, 32], cfg, weight_map).ops == [("passthrough", "lm_head.weight", "bf16", ("lm_head.weight",))]
     assert spec_plan_fn("model.layers.0.mlp.down_proj.weight", [2, 32], cfg, weight_map).ops == [
-        ("copy", "model.layers.0.mlp.down_proj.weight")]
+        ("passthrough", "model.layers.0.mlp.down_proj.weight", "bf16", ("model.layers.0.mlp.down_proj.weight",))]
     assert recipe == before
     assert snapshot == {p.name: p.read_bytes() for p in fp8_general_source.iterdir()}
 
@@ -942,7 +942,7 @@ def test_fp8_chain_joint_translation_is_pure(fp8_source, fp8_recipe, factory_pro
         "quant", "model.proj.weight", scheme)
     assert spec_plan_fn("lm_head.weight", [2, 8], cfg, weight_map).ops[0] == (
         "cast", "lm_head.weight", "bf16")
-    assert spec_plan_fn("z.weight", [2, 8], cfg, weight_map).ops[0] == ("copy", "z.weight")
+    assert spec_plan_fn("z.weight", [2, 8], cfg, weight_map).ops[0] == ("passthrough", "z.weight", "bf16", ("z.weight",))
     assert fp8_recipe == before and not factory_probe
     assert snapshot == {p.name: p.read_bytes() for p in fp8_source.iterdir()}
 

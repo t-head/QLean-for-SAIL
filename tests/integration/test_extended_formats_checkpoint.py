@@ -138,6 +138,8 @@ def _assert_resume_state(case, run, *, processed, expected_stats, statuses=None)
     assert len(rows) == len(schemes) and {row["scheme"] for row in rows} == schemes
     for row in rows:
         scheme = row["scheme"]
+        if scheme.startswith("passthrough"):
+            continue  # byte-equality rows carry no bound ratio
         ok, error = statuses.get(f"{scheme}|ok", 0), statuses.get(f"{scheme}|error_RuntimeError", 0)
         assert {key: int(row[key]) for key in (
             "tensors", "ok", "violation", "skipped", "error", "total_violations", "total_boundary"
@@ -643,6 +645,32 @@ def test_bf16_to_nvfp4_checkpoint(checkpoint_factory, build_conversion, recipe_f
 
 
 @pytest.mark.cpu
+def test_3d_nvfp4_passthrough_checkpoint(checkpoint_factory, build_conversion, recipe_factory):
+    import torch
+
+    copies = _copies()
+    packed = torch.full((2, 4, 64), 0x31, dtype=torch.uint8)
+    local = torch.full((2, 4, 8), 0.5, dtype=torch.float8_e4m3fn)
+    global_scale = torch.tensor([2.0], dtype=torch.float32)
+    case = checkpoint_factory(text_quant=True, custom_shards=[
+        {"x.weight": packed, "x.bias": copies["x.bias"]},
+        {"x.weight_scale": local, "x.weight_global_scale": global_scale,
+         "lm_head.weight": copies["lm_head.weight"]}])
+    recipe = _engine_recipe(recipe_factory, [
+        {"name": "weights", "match": "x.weight", "src": "nvfp4", "dst": "passthrough"},
+    ], primary_scheme=None, config_writer="none", scale_naming="underscore")
+    conversion = build_conversion(case, custom_recipe=recipe)
+
+    expected = {**copies, "x.weight": packed, "x.weight_scale": local,
+                "x.weight_global_scale": global_scale}
+    source_of = {**{key: key for key in copies},
+                 **{key: "x.weight" for key in (
+                     "x.weight", "x.weight_scale", "x.weight_global_scale")}}
+    config = _run_and_check(case, conversion, expected, source_of)
+    assert config == case.config
+
+
+@pytest.mark.cpu
 def test_expert_unpack_to_nvfp4_checkpoint(checkpoint_factory, build_conversion, recipe_factory):
     import torch
 
@@ -678,7 +706,9 @@ def test_expert_unpack_to_nvfp4_checkpoint(checkpoint_factory, build_conversion,
     assert config["expert_dtype"] == config["text_config"]["expert_dtype"] == "fp4"
     report = json.loads((case.output / "qlean_verify" / "verify_run_info.json").read_text())
     assert report["error_rows"] == 0 and report["violation_shards"] == 0
-    assert report["by_scheme_status"] == {"NVFP4|ok": 2}
+    statuses = dict(report["by_scheme_status"])
+    statuses.pop("passthrough_bf16|ok", None)  # fallback copies
+    assert statuses == {"NVFP4|ok": 2}
 
 
 @pytest.mark.cpu
@@ -714,7 +744,9 @@ def test_expert_fused_to_nvfp4_checkpoint(checkpoint_factory, build_conversion, 
     _assert_compressed_config(config, "NVFP4")
     report = json.loads((case.output / "qlean_verify" / "verify_run_info.json").read_text())
     assert report["error_rows"] == 0 and report["violation_shards"] == 0
-    assert report["by_scheme_status"] == {"NVFP4|ok": 1}
+    statuses = dict(report["by_scheme_status"])
+    statuses.pop("passthrough_bf16|ok", None)  # fallback copies
+    assert statuses == {"NVFP4|ok": 1}
 
 
 @pytest.mark.cpu
@@ -748,7 +780,9 @@ def test_expert_unpack_to_mxfp8_checkpoint(checkpoint_factory, build_conversion,
     assert config["expert_dtype"] == config["text_config"]["expert_dtype"] == "fp8"
     report = json.loads((case.output / "qlean_verify" / "verify_run_info.json").read_text())
     assert report["error_rows"] == 0 and report["violation_shards"] == 0
-    assert report["by_scheme_status"] == {"MXFP8|ok": 2}
+    statuses = dict(report["by_scheme_status"])
+    statuses.pop("passthrough_bf16|ok", None)  # fallback copies
+    assert statuses == {"MXFP8|ok": 2}
 
 
 @pytest.mark.parametrize("kind", [
@@ -798,12 +832,14 @@ def test_passthrough_checkpoint_preserves_source_config(checkpoint_factory, buil
         pytest.fail("Passthrough must not call the quantizer")
 
     monkeypatch.setattr(plan, "weight_quant", forbidden)
-    scale, = scales.values()
-    scale_name = _scale_key("x.weight", naming)
-    expected = {**copies, "x.weight": raw.view(torch.uint8) if kind == "mxfp4" else raw,
-                scale_name: scale.view(torch.uint8) if kind == "mxfp4" else scale}
-    config = _run_and_check(case, conversion, expected,
-                            {**{k: k for k in copies}, "x.weight": name, scale_name: name})
+    # Verbatim passthrough: weight and every companion keep their source keys,
+    # independent of scale_naming.
+    expected = {**copies, name: raw}
+    source_of = {**{k: k for k in copies}, name: name}
+    for key, scale in scales.items():
+        expected[key] = scale
+        source_of[key] = name
+    config = _run_and_check(case, conversion, expected, source_of)
     assert config == case.config
 
 
@@ -851,12 +887,12 @@ def test_sglang_mixed_passthrough_writer(checkpoint_factory, build_conversion, r
         {"name": "channel", "match": "z.weight", "dst": "FP8_DYNAMIC"}],
         primary_scheme="MXFP4", sglang_wa=True)
     conversion = build_conversion(case, custom_recipe=recipe)
-    expected = {**copies, "x.weight": raw4.view(torch.uint8), "x.weight_scale": scale4,
-                "y.weight": raw8, "y.weight_scale": scale8,
+    expected = {**copies, "x.weight_packed": raw4, "x.weight_scale": scale4,
+                "y.weight": raw8, "y.weight_scale_inv": scale8,
                 "z.weight": torch.full((2, 32), 448, dtype=torch.float32).to(torch.float8_e4m3fn),
                 "z.weight_scale": torch.ones((2, 1), dtype=torch.float32)}
     source_of = {key: key.removesuffix("_scale") for key in expected}
-    source_of.update({"x.weight": "x.weight_packed", "x.weight_scale": "x.weight_packed"})
+    source_of.update({"x.weight_scale": "x.weight_packed", "y.weight_scale_inv": "y.weight"})
     config = _run_and_check(case, conversion, expected, source_of)
     qconfig = {"quant_method": "mxfp4", "ignore": ["lm_head"], "expert_dtype": "fp4",
                "fp8_blockwise_layers": ["y"], "fp8_channelwise_layers": ["z"]}
@@ -924,8 +960,8 @@ def test_resume_checkpoint_verification_recovery(
         expected_stats = dict(core_stats)
         statuses = None
         if mode == "bound":
-            expected_stats["verify_rows"] = 2
-            statuses = {"W8A8|ok": 2 - errors}
+            expected_stats["verify_rows"] = 4
+            statuses = {"W8A8|ok": 2 - errors, "passthrough_bf16|ok": 2}
             if errors:
                 expected_stats["verify_errors"] = errors
                 statuses["W8A8|error_RuntimeError"] = errors
@@ -987,7 +1023,7 @@ def test_resume_checkpoint_verification_recovery(
         path.rename(path.with_suffix(".saved"))
     elif scenario == "short-sidecar":
         lines = sidecars[target].splitlines(keepends=True)
-        assert len(lines) == 2
+        assert len(lines) == 3  # header + fallback copy + quant row
         _sidecar(case, target).write_bytes(b"".join(lines[:-1]))
     elif scenario == "verify-error":
         assert b"error_RuntimeError" in sidecars[target]

@@ -42,7 +42,8 @@ MXFP4_GROUP_SIZE = 32
 # At roughly 22 bytes per element, 32M elements keep temporary memory below ~1 GB.
 VERIFY_CHUNK_ELEMS = 32 << 20
 
-_VERIFIABLE_KINDS = ("quant", "expert_quant", "quant_pack_acext")
+_VERIFIABLE_KINDS = ("quant", "expert_quant", "quant_pack_acext",
+                     "passthrough")
 
 # Resolve optional torch attributes before exception handling can fail on them.
 _OOM_ERRORS = tuple(
@@ -140,6 +141,28 @@ def _produced_outputs(op: tuple, produced: list) -> dict:
 
 def _produced_pair(op: tuple, produced: list):
     return tuple(_produced_outputs(op, produced).values())[:2]
+
+
+def _byte_diff(actual: torch.Tensor, expected: torch.Tensor) -> int:
+    """0 when dtype/shape/bytes match; -1 on layout mismatch; else differing bytes.
+
+    Comparing raw bytes avoids NaN != NaN false positives.
+    """
+    if actual is expected:
+        return 0  # passthrough returns the source object itself
+    if (actual.dtype != expected.dtype or actual.shape != expected.shape
+            or actual.element_size() != expected.element_size()):
+        return -1
+    # reshape(-1) keeps 0-dim scalars viewable: view(uint8) rejects dim-0 tensors
+    # when element sizes differ (e.g. a stored FP32 global scale).
+    left = actual.contiguous().reshape(-1).view(torch.uint8)
+    right = expected.contiguous().reshape(-1).view(torch.uint8)
+    # Chunked compare bounds the boolean temporary to a fixed size.
+    diff = 0
+    for start in range(0, left.numel(), VERIFY_CHUNK_ELEMS):
+        diff += int((left[start:start + VERIFY_CHUNK_ELEMS]
+                     != right[start:start + VERIFY_CHUNK_ELEMS]).sum().item())
+    return diff
 
 
 def _bound_check_chunked(w_ref, qw, qs, quant_mode: str, dequant_fn) -> dict:
@@ -263,6 +286,8 @@ def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir,
 
     out_name = op_output_names(op)[0]
     scheme = op_scheme(op)
+    if kind == "passthrough":
+        scheme = f"passthrough_{op[2]}"
 
     def emit(status, quant_mode="", numel=-1, violations=-1, boundary=-1,
              max_over_ratio=-1.0, detail=""):
@@ -283,6 +308,56 @@ def verify_op(op, weight, produced, ctx, file_name, name, *, out_dir,
             logging.WARNING,
         )
         emit("skipped_streamed", quant_mode, math.prod(weight.shape))
+        return
+
+    if kind == "passthrough":
+        # Byte equality of every source and companion tensor: passthrough must not
+        # alter, convert or reorder storage.
+        result = None
+        status = ""
+        detail = ""
+        numel = -1
+        try:
+            keys = op_output_names(op)
+            produced_map = dict(produced)
+            numel = weight.numel()
+            diffs = []
+            for index, key in enumerate(keys):
+                source = weight if index == 0 else ctx.get_tensor_cpu(key)
+                actual = produced_map.get(key)
+                if actual is None:
+                    raise ValueError(f"produced tensors lack {key!r}")
+                diff = _byte_diff(actual, source)
+                if diff < 0:
+                    diffs.append(f"{key}: layout differs")
+                elif diff:
+                    diffs.append(f"{key}: {diff} bytes differ")
+            result = diffs
+        except Exception as exc:
+            if isinstance(exc, _OOM_ERRORS) and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            ctx.bump("verify_errors")
+            status = f"error_{type(exc).__name__}"
+            detail = str(exc).replace("\n", " ").replace("\r", " ")[:200]
+            _log_once(
+                ("error", file_name, "passthrough", type(exc).__name__),
+                f"[verify] passthrough check failed ({type(exc).__name__}); "
+                f"shard={file_name}, first: {name} -> {out_name}: {detail}",
+                logging.ERROR,
+            )
+        if result is None:
+            emit(status, scheme, numel, detail=detail)
+            return
+        if result:
+            detail = "; ".join(result)[:200]
+            _log_once(
+                ("violation", file_name, "passthrough", op[2]),
+                f"[verify] passthrough output differs from source; shard={file_name}, "
+                f"first: {name} -> {out_name}: {detail}",
+                logging.ERROR,
+            )
+        emit("violation" if result else "ok",
+             scheme, numel, len(result), 0)
         return
 
     if scheme == "acext_int4":

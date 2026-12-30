@@ -68,7 +68,7 @@ quant_stage:
 |:---|:---|:---|
 | `primary_scheme` | — | The scheme recorded in the output `config.json`: `W8A8` \| `FP8_BLOCK` \| `FP8_DYNAMIC` \| `MXFP4` \| `MXFP8` \| `NVFP4`. Each region's own `dst` is what actually quantizes a tensor; `primary_scheme` is the global label, required when `config_writer: compressed_tensors` |
 | `config_writer` | `compressed_tensors` | `compressed_tensors` writes standard `quantization_config`; `none` skips this writer |
-| `sglang_wa` | `auto` | Inject an sglang weight/activation block into the config. `auto` enables it only for MXFP4; override with `true` / `false` |
+| `sglang_wa` | `auto` | Inject an sglang weight/activation block into the config. Only takes effect for an MXFP4 destination or an mxfp4 passthrough source; without one, `auto` and `true` are both no-ops. `false` disables it |
 | `scale_naming` | `underscore` | Output scale key style: `underscore` → `x.weight_scale`, `dot` → `x.scale`. Match whatever the target runtime expects |
 
 ### Execution
@@ -118,7 +118,7 @@ Rules the engine enforces:
 - The last region must be the catch-all `match: "*"` with `when: always`; it copies whatever nothing else matched.
 - Every non-fallback region must match at least one tensor, otherwise the run aborts.
 - Omitting `dst` copies the tensor unchanged, which is valid **only for a `bf16` source** (a quantized source with no `dst` raises "missing dst for non-bf16 source"). To emit BF16 from a quantized source, set `dst: bf16`.
-- `dst: passthrough` keeps the packed bytes and the source scale instead of dequant→requant; valid only for `bf16`, `fp8_block`, `mxfp4`, `mxfp8` sources, and it cannot be combined with `transpose: true`, `split_gate_up`, or `expert_mode: unpack`.
+- `dst: passthrough` keeps the stored bytes and every companion tensor under their original source keys instead of dequant→requant. It exists for framework friendliness: modules already stored in a format the serving framework loads natively stay in that exact format, so the checkpoint needs no conversion and no lossy round trip. Valid for any source format, at any rank (2D or 3D). Nothing is renamed or converted: `nvfp4` copies `weight_packed` + local scale + global scale (`_global_scale` or `_scale_2`), `int4` copies the packed weight + `weight_scale` (+ `weight_shape` when present), and `mxfp4`/`mxfp8`/`fp8_block` copy the weight plus every consumed companion scale unchanged, independent of `scale_naming`. Passthrough cannot be combined with `transpose: true`, `split_gate_up`, or `expert_mode: unpack`. A weight with companion scale tensors is never copied silently: if it matches no region or a region without `dst`, planning fails and asks for an explicit region.
 - Scale-search fields (`scale_search`, `mse_divisor_*`, `mse_refine_step`) are valid only on `dst: FP8_DYNAMIC` / `dst: FP8_BLOCK` regions. `scale_search: mse` requires an explicit `mse_divisor_min/max/step` grid, and `mse_*` fields without `scale_search: mse` are rejected. These fields are part of the recipe fingerprint.
 
 ## Basic Recipe

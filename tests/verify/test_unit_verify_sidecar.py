@@ -449,6 +449,46 @@ def test_mxfp8_fused_experts_reject_mismatched_output_shapes(verify_case, malfor
     assert case.ctx.stats == {"verify_rows": 1, "verify_errors": 1}
 
 
+def test_bf16_passthrough_copy_is_verified(verify_case):
+    case = verify_case
+    case.produced = [("x.weight", case.weight.clone())]
+
+    _emit(case, ("passthrough", "x.weight", "bf16", ("x.weight",)))
+    row, = _rows(case)
+    assert row["scheme"] == "passthrough_bf16" and row["quant_mode"] == "passthrough_bf16"
+    assert row["status"] == "ok"
+
+
+@pytest.mark.parametrize("damaged", [False, True], ids=["valid", "damaged-companion"])
+@pytest.mark.parametrize("scalar_global", [False, True], ids=["vector-global", "scalar-global"])
+def test_nvfp4_passthrough_compares_every_companion(verify_case, damaged, scalar_global):
+    import torch
+
+    case = verify_case
+    packed = torch.full((2, 16), 0x31, dtype=torch.uint8)
+    local = torch.full((2, 2), 0.5, dtype=torch.float8_e4m3fn)
+    # Exporters store the global scale either as [1] or as a 0-dim scalar.
+    global_scale = torch.tensor(2.0 if scalar_global else [2.0], dtype=torch.float32)
+    stored = {"x.weight_scale": local, "x.weight_global_scale": global_scale}
+    case.ctx.weight_map.update({"x.weight_scale": "b", "x.weight_global_scale": "c"})
+    case.ctx.get_tensor_cpu = stored.__getitem__
+    case.weight = packed
+    produced_local = local.clone()
+    if damaged:
+        produced_local[0, 0] = 1.0
+    case.produced = [("x.weight", packed), ("x.weight_scale", produced_local),
+                     ("x.weight_global_scale", global_scale.clone())]
+
+    _emit(case, ("passthrough", "x.weight", "nvfp4",
+                 ("x.weight", "x.weight_scale", "x.weight_global_scale")))
+
+    row, = _rows(case)
+    assert row["scheme"] == "passthrough_nvfp4"
+    assert row["status"] == ("violation" if damaged else "ok")
+    assert int(row["violations"]) == (1 if damaged else 0)
+    assert int(row["numel"]) == packed.numel()
+
+
 def test_nvfp4_quant_is_bound_checked(verify_case):
     import torch
     from qlean.utils.nvfp4_quant import nvfp4_weight_quant

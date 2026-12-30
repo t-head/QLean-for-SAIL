@@ -96,7 +96,7 @@ def test_groupwise_rejects_invalid_input(shape, dtype_name, group_size):
 
 @pytest.mark.parametrize("kind", ["fp8_block", "mxfp4", "mxfp8"])
 @pytest.mark.parametrize("naming", ["dot", "underscore"])
-def test_passthrough_keeps_bytes_and_normalizes_keys(monkeypatch, kind, naming):
+def test_passthrough_keeps_bytes_and_source_keys(monkeypatch, kind, naming):
     import torch
     from qlean.modifiers_engine._runtime import plan
     from qlean.modifiers_engine._runtime.region_router import normalize_regions, spec_plan_fn
@@ -127,17 +127,17 @@ def test_passthrough_keeps_bytes_and_normalizes_keys(monkeypatch, kind, naming):
     op, = spec_plan_fn(name, list(raw.shape), cfg, weight_map=ctx.weight_map).ops
     before, scale_before = raw.view(torch.uint8).clone(), scale.view(torch.uint8).clone()
     actual = plan.execute_op(op, raw, cfg, ctx, src_name=name)
-    out_scale = "x.scale" if naming == "dot" else "x.weight_scale"
-    assert [k for k, _ in actual] == plan.op_output_names(op) == ["x.weight", out_scale]
+    # Verbatim: weight and scale keep their source keys regardless of scale_naming.
+    assert [k for k, _ in actual] == plan.op_output_names(op) == [name, scale_name]
     torch.testing.assert_close(actual[0][1].view(torch.uint8), before, rtol=0, atol=0)
     torch.testing.assert_close(actual[1][1].view(torch.uint8), scale_before, rtol=0, atol=0)
-    assert actual[0][1].dtype == (torch.uint8 if kind == "mxfp4" else raw.dtype)
-    assert actual[1][1].dtype == (torch.uint8 if kind == "mxfp4" else scale.dtype)
+    assert actual[0][1].dtype == raw.dtype
+    assert actual[1][1].dtype == scale.dtype
     assert actual[0][1].data_ptr() == raw.data_ptr()
     assert reads == [scale_name]
 
 
-@pytest.mark.parametrize("fault", ["ctx", "src_name", "scale", "dtype", "shape", "unsupported"])
+@pytest.mark.parametrize("fault", ["ctx", "dtype", "shape"])
 def test_passthrough_rejects_incomplete_contract(fault):
     import torch
     from qlean.modifiers_engine._runtime.plan import execute_op
@@ -148,12 +148,24 @@ def test_passthrough_rejects_incomplete_contract(fault):
         raw = raw.float()
     if fault == "shape":
         scale = torch.ones((1, 1), dtype=torch.uint8)
-    ctx = SimpleNamespace(weight_map={} if fault == "scale" else {"x.scale": "b"},
+    ctx = SimpleNamespace(weight_map={"x.scale": "b"},
                           get_tensor_cpu=lambda key: scale)
-    op = ("passthrough_quant", "x.weight", "nvfp4" if fault == "unsupported" else "mxfp4")
+    op = ("passthrough", "x.weight", "mxfp4", ("x.weight", "x.scale"))
     with pytest.raises(ValueError):
         execute_op(op, raw, {}, None if fault == "ctx" else ctx,
-                   src_name=None if fault == "src_name" else "x.weight")
+                   src_name="x.weight")
+
+
+def test_passthrough_unknown_src_copies_verbatim():
+    import torch
+    from qlean.modifiers_engine._runtime.plan import execute_op
+
+    # Copying does not reject unknown layouts: no scale contract to enforce.
+    raw = torch.zeros((2, 16), dtype=torch.int8)
+    produced = execute_op(("passthrough", "x.weight", "int8", ("x.weight",)),
+                          raw, {}, SimpleNamespace(weight_map={}, get_tensor_cpu=None),
+                          src_name="x.weight")
+    assert produced == [("x.weight", raw)]
 
 
 def test_nvfp4_quant_emits_four_tensor_layout():
@@ -218,7 +230,6 @@ def test_nvfp4_3d_fused_quant_matches_per_expert_2d():
 @pytest.mark.parametrize("overrides, match", [
     ({"scale_naming": "dot"}, "scale_naming=underscore"),
     ({"scale_naming": "auto"}, "scale_naming=underscore"),
-    ({"sglang_wa": True}, "sglang_wa is not supported with NVFP4"),
 ])
 def test_nvfp4_region_rejects_incompatible_settings(overrides, match):
     from qlean.modifiers_engine.generalQuantEngine.base import GeneralQuantEngineModifier
@@ -229,6 +240,20 @@ def test_nvfp4_region_rejects_incompatible_settings(overrides, match):
         primary_scheme="NVFP4", **overrides)
     with pytest.raises(ValueError, match=match):
         modifier.on_initialize(None)
+
+
+@pytest.mark.parametrize("wa", [True, "true", "auto"])
+def test_sglang_wa_is_noop_without_mxfp4(wa):
+    from qlean.modifiers_engine.generalQuantEngine.base import GeneralQuantEngineModifier
+
+    # The WA rewrite only targets the mxfp4 config flavor; without an MXFP4
+    # destination or mxfp4 passthrough it must not block or alter the run.
+    modifier = GeneralQuantEngineModifier(
+        regions=[{"name": "weights", "match": "x.weight", "dst": "NVFP4"},
+                 {"name": "fallback", "match": "*"}],
+        primary_scheme="NVFP4", sglang_wa=wa)
+    modifier.on_initialize(None)
+    assert not modifier._sglang_wa_enabled()
 
 
 def test_nvfp4_accepts_3d_fused_and_rejects_misaligned():
@@ -337,7 +362,7 @@ _RECORDED_PLANS = []
 
 def _record_plan_fn(name, shape, cfg, weight_map=None, decoded_shape=False):
     _RECORDED_PLANS.append((name, list(shape), decoded_shape))
-    return [("copy", name)]
+    return [("passthrough", name, "bf16", (name,))]
 
 
 def test_execution_phase_declares_shapes_as_decoded():
@@ -405,31 +430,157 @@ def test_mxfp8_unpack_alignment_gate_uses_decoded_shape():
     assert all(op[4] is False for op in executed)
 
 
-@pytest.mark.parametrize("kind", ["copy", "cast", "quant", "expert_quant",
-                                 "quant_pack_acext", "quant_int4_groupwise", "passthrough_quant"])
+def test_bf16_passthrough_keeps_packed_looking_key():
+    from qlean.modifiers_engine._runtime.region_router import compile_region_to_ops
+
+    # Verbatim applies to bf16 too: no weight_packed -> weight normalization.
+    region = {"name": "pass", "match": "*", "src": "bf16", "dst": "passthrough"}
+    assert compile_region_to_ops("x.weight_packed", [2, 4], region, {}) == [
+        ("passthrough", "x.weight_packed", "bf16")]
+
+
+def test_nvfp4_passthrough_locates_global_scale_by_name():
+    import torch
+    from qlean.modifiers_engine._runtime import plan
+    from qlean.modifiers_engine._runtime.region_router import normalize_regions, spec_plan_fn
+
+    packed = torch.full((2, 32), 0x31, dtype=torch.uint8)
+    local = torch.full((2, 4), 0.5, dtype=torch.float8_e4m3fn)
+    # Insertion order puts another companion before the global scale.
+    stored = {"x.weight_scale": local, "x.input_scale": torch.tensor([1.0]),
+              "x.weight_global_scale": torch.tensor([2.0])}
+    weight_map = {key: "a" for key in ("x.weight", *stored)}
+    ctx = SimpleNamespace(weight_map=weight_map, get_tensor_cpu=stored.__getitem__)
+    cfg = {"_regions": normalize_regions(
+        [{"name": "pass", "match": "*", "src": "nvfp4", "dst": "passthrough"}])}
+    op, = spec_plan_fn("x.weight", [2, 64], cfg, weight_map=weight_map).ops
+    produced = plan.execute_op(op, packed, cfg, ctx, src_name="x.weight")
+    assert dict(produced)["x.weight_global_scale"] is stored["x.weight_global_scale"]
+
+
+def test_spec_plan_embeds_nvfp4_companion_names_verbatim():
+    import torch
+    from qlean.modifiers_engine._runtime import plan
+    from qlean.modifiers_engine._runtime.region_router import normalize_regions, spec_plan_fn
+
+    weight_map = {"x.weight": "a", "x.weight_scale": "b", "x.weight_scale_2": "c"}
+    cfg = {"_regions": normalize_regions(
+        [{"name": "pass", "match": "*", "src": "nvfp4", "dst": "passthrough"}])}
+    op, = spec_plan_fn("x.weight", [4, 64], cfg, weight_map=weight_map).ops
+    # '_scale_2' is a multiplier while '_global_scale' is a divisor; never rename it.
+    assert op[3] == ("x.weight", "x.weight_scale", "x.weight_scale_2")
+    assert plan.op_output_names(op) == list(op[3])
+
+
+@pytest.mark.parametrize("shape", [(4, 64), (2, 4, 64)])
+def test_nvfp4_passthrough_copies_all_companions(shape):
+    import torch
+    from qlean.modifiers_engine._runtime import plan
+    from qlean.modifiers_engine._runtime.region_router import normalize_regions, spec_plan_fn
+
+    packed = torch.full((*shape[:-1], shape[-1] // 2), 0x31, dtype=torch.uint8)
+    local = torch.full((*shape[:-1], shape[-1] // 16), 0.5,
+                       dtype=torch.float8_e4m3fn)
+    global_scale = torch.tensor([2.0], dtype=torch.float32)
+    stored = {"x.weight_scale": local, "x.weight_global_scale": global_scale}
+    weight_map = {key: "a" for key in ("x.weight", *stored)}
+    ctx = SimpleNamespace(weight_map=weight_map, get_tensor_cpu=stored.__getitem__)
+    cfg = {"_regions": normalize_regions(
+        [{"name": "pass", "match": "*", "src": "nvfp4", "dst": "passthrough"}])}
+    op, = spec_plan_fn("x.weight", list(shape), cfg, weight_map=weight_map).ops
+    before = {key: value.clone() for key, value in stored.items()}
+    produced = plan.execute_op(op, packed, cfg, ctx, src_name="x.weight")
+    assert [key for key, _ in produced] == [
+        "x.weight", "x.weight_scale", "x.weight_global_scale"]
+    assert produced[0][1].data_ptr() == packed.data_ptr()
+    for (key, value), expected in zip(produced[1:], before.values()):
+        assert value.dtype == expected.dtype
+        torch.testing.assert_close(value.view(torch.uint8), expected.view(torch.uint8),
+                                   rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("src, extra_key", [
+    ("nvfp4", "x.input_global_scale"),
+    ("nvfp4", "x.input_scale"),
+    ("mxfp4", "x.weight_offset"),
+])
+def test_passthrough_carries_consumed_companions_verbatim(src, extra_key):
+    import torch
+    from qlean.modifiers_engine._runtime import plan
+    from qlean.modifiers_engine._runtime.region_router import normalize_regions, spec_plan_fn
+
+    if src == "nvfp4":
+        raw = torch.full((4, 32), 0x31, dtype=torch.uint8)
+        stored = {"x.weight_scale": torch.full((4, 4), 0.5, dtype=torch.float8_e4m3fn),
+                  "x.weight_global_scale": torch.tensor([2.0], dtype=torch.float32)}
+        name = "x.weight"
+    else:
+        raw = torch.full((4, 8), -15, dtype=torch.int8)
+        stored = {"x.weight_scale": torch.full((4, 1), 126, dtype=torch.int8)}
+        name = "x.weight_packed"
+    stored[extra_key] = torch.tensor([1.0], dtype=torch.float32)
+    weight_map = {key: "a" for key in (name, *stored)}
+    ctx = SimpleNamespace(weight_map=weight_map, get_tensor_cpu=stored.__getitem__)
+    cfg = {"_regions": normalize_regions(
+        [{"name": "pass", "match": "*", "src": src, "dst": "passthrough"}])}
+    op, = spec_plan_fn(name, list(raw.shape), cfg, weight_map=weight_map).ops
+    produced = plan.execute_op(op, raw, cfg, ctx, src_name=name)
+    # The source filter consumes these keys, so passthrough must emit them.
+    assert [key for key, _ in produced] == plan.op_output_names(op)
+    assert extra_key in [key for key, _ in produced]
+    value = dict(produced)[extra_key]
+    torch.testing.assert_close(value.view(torch.uint8),
+                               stored[extra_key].view(torch.uint8), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("with_shape", [True, False])
+def test_int4_passthrough_keeps_packed_key_and_companions(with_shape):
+    import torch
+    from qlean.modifiers_engine._runtime import plan
+    from qlean.modifiers_engine._runtime.region_router import normalize_regions, spec_plan_fn
+
+    packed = torch.full((4, 8), 0x76543210, dtype=torch.int32)
+    scale = torch.full((4, 2), 0.5, dtype=torch.bfloat16)
+    weight_map = {"x.weight_packed": "a", "x.weight_scale": "b"}
+    stored = {"x.weight_scale": scale}
+    if with_shape:
+        weight_map["x.weight_shape"] = "c"
+        stored["x.weight_shape"] = torch.tensor([4, 64], dtype=torch.int64)
+    ctx = SimpleNamespace(weight_map=weight_map, get_tensor_cpu=stored.__getitem__)
+    cfg = {"_regions": normalize_regions(
+        [{"name": "pass", "match": "*", "src": "int4", "dst": "passthrough"}])}
+    op, = spec_plan_fn("x.weight_packed", [4, 64], cfg, weight_map=weight_map).ops
+    produced = plan.execute_op(op, packed, cfg, ctx, src_name="x.weight_packed")
+    expected_keys = ["x.weight_packed", "x.weight_scale"]
+    if with_shape:
+        expected_keys.append("x.weight_shape")
+    assert [key for key, _ in produced] == expected_keys
+
+
+@pytest.mark.parametrize("kind", ["cast", "quant", "expert_quant",
+                                 "quant_pack_acext", "quant_int4_groupwise", "passthrough"])
 def test_all_op_types_emit_predicted_keys(kind):
     import torch
     from qlean.modifiers_engine._runtime.plan import OP_TYPES, execute_op, op_output_names
 
-    assert OP_TYPES == {"copy", "cast", "quant", "expert_quant", "quant_pack_acext",
-                        "quant_int4_groupwise", "passthrough_quant"}
+    assert OP_TYPES == {"cast", "quant", "expert_quant", "quant_pack_acext",
+                        "quant_int4_groupwise", "passthrough"}
     weight = torch.full((64, 64), 7.0, dtype=torch.float32)
     ctx = None
-    if kind == "copy":
-        op, expected = (kind, "x.weight"), {"x.weight": weight}
-    elif kind == "cast":
+    if kind == "cast":
         op, expected = (kind, "x.weight", "bf16"), {"x.weight": weight.to(torch.bfloat16)}
     elif kind == "quant_int4_groupwise":
         op = (kind, "x.weight", 32)
         expected = {"x.weight_packed": torch.full((64, 8), -1, dtype=torch.int32),
                     "x.weight_scale": torch.ones((64, 2), dtype=torch.bfloat16),
                     "x.weight_shape": torch.tensor([64, 64], dtype=torch.int64)}
-    elif kind == "passthrough_quant":
+    elif kind == "passthrough":
         weight = torch.full((64, 32), 0x77, dtype=torch.uint8)
         scale = torch.full((64, 2), 127, dtype=torch.uint8)
         ctx = SimpleNamespace(weight_map={"x.scale": "b"}, get_tensor_cpu=lambda key: scale)
-        op = (kind, "x.weight", "mxfp4")
-        expected = {"x.weight": weight, "x.weight_scale": scale}
+        # Plan time embeds the resolved verbatim output keys in the op.
+        op = (kind, "x.weight", "mxfp4", ("x.weight", "x.scale"))
+        expected = {"x.weight": weight, "x.scale": scale}
     elif kind == "quant":
         op = (kind, "x.weight", "FP8_DYNAMIC")
         expected = {"x.weight": torch.full((64, 64), 448, dtype=torch.float32),
