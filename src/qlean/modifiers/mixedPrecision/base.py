@@ -288,7 +288,13 @@ def copy_w8a8_files(target_path: str, w8a8_path: str, w8a8_layer_dict):
     replace_files = set(w8a8_layer_dict.keys())
 
     #copy file to target path
+    # Bookkeeping of the fully-quantized checkpoint; it does not describe the mixed model.
+    skipped_files = {"qlean_config.json", ".qlean_engine_fingerprint.json"}
     for root, dirs, files in os.walk(w8a8_path):
+        # Verification reports describe the fully-quantized model, not the mixed one.
+        dirs[:] = [d for d in dirs if d != "qlean_verify"]
+        if os.path.relpath(root, w8a8_path) == ".":
+            files = [f for f in files if f not in skipped_files]
         for file in files:
             # Calculate relative path
             rel_path = os.path.relpath(os.path.join(root, file), w8a8_path)

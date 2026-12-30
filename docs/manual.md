@@ -200,7 +200,9 @@ qlean --model_name ZhipuAI/GLM-5.3-Flash \
 A recipe with `mixedPrecisionModifier` needs both `--save_path` and `--mix_path`, and the two must differ. Each holds one model:
 
 - `--save_path` holds the fully quantized model, with `qlean_config.json` like any other output.
-- `--mix_path` holds the mixed model and has no `qlean_config.json`.
+- `--mix_path` holds the mixed model and its own `qlean_config.json`.
+
+Both records hold the full recipe of the run in `recipe_content`, while `modifier_chain` lists only the steps that produced the weights in the directory holding the record (the quantization modifier in `--save_path`, `mixedPrecisionModifier` in `--mix_path`). To apply `mixedPrecisionModifier` on its own, point `--save_path` at an already quantized model and pass a recipe with only `mixedPrecisionModifier`; the quantized directory is then left untouched.
 
 The built-in recipe for `Qwen/Qwen3-235B-A22B` uses `mixedPrecisionModifier` with `layers: ['88', '89', '92-93']`, so those four layers stay in the source precision. By default the quantization step of that recipe runs the legacy implementation; with `--legacy-backend engine` it runs on the engine and `mixedPrecisionModifier` stays unchanged. Both backends produce identical tensors in both directories.
 

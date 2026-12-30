@@ -41,4 +41,9 @@ Other branches: [verification.md](verification.md#troubleshooting).
 
 ## What is `qlean_config.json`?
 
-It records the tool version, timestamps, model paths, input/output formats, the recipe path and its full content, the modifier chain, and the CLI arguments. Use it to trace what ran, to reproduce a conversion elsewhere, or to attach it when reporting an issue. With `--recipe`, `input_format` and `output_format` are recorded as `user_specified`; `recipe_content` describes what actually ran.
+It is the record of what a conversion ran with: the tool version, timestamps, model paths, input/output formats, the CLI arguments, and the recipe. Use it to trace what ran, to reproduce a conversion elsewhere, or to attach it when reporting an issue. Two fields about the recipe are defined as follows:
+
+- `recipe_content` is the recipe as actually applied in the run, after any builtin translation; `recipe_path` is the path it was loaded from.
+- `modifier_chain` lists the modifiers that produced the weights in the directory holding the file, so a mixed model directory (`--mix_path`) lists `mixedPrecisionModifier` alone.
+
+With `--recipe`, `input_format` and `output_format` are recorded as `user_specified`.
