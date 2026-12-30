@@ -534,6 +534,26 @@ def test_default_legacy_keeps_mixed_recipe_on_old_modifiers(source, tmp_path, fa
     assert "legacy_compat" not in meta
 
 
+def test_engine_runs_postprocessor_only_recipe_unchanged(source, tmp_path, factory_probe):
+    from qlean.args import ModelArguments
+    from qlean.core import utils
+
+    mixed = {"layers": ["0-1"], "num_layers": 2}
+    path = tmp_path / "mixed-only.yaml"
+    path.write_text(json.dumps({"quant_stage": {"quant_modifiers": {
+        "mixedPrecisionModifier": mixed,
+    }}}))
+    args = ModelArguments(
+        "Toy", str(source), str(tmp_path / "out"), recipe=str(path),
+        mix_path=str(tmp_path / "mix"), legacy_backend="engine",
+    )
+    mods, meta = utils.get_modifiers_from_recipe("day0", args)
+
+    assert factory_probe == ["mixedPrecisionModifier"]
+    assert mods[0].params == {**mixed, "stage": "quant", "group": "quant"}
+    assert "legacy_compat" not in meta
+
+
 @pytest.mark.parametrize("target_kind", ["same", "inside-source", "parent", "old-output"])
 def test_unsafe_outputs_fail_before_factory(source, recipe, tmp_path, factory_probe, target_kind):
     from qlean.args import ModelArguments

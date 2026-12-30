@@ -82,6 +82,9 @@ def translate_legacy_recipe(recipe, model_path, *, route=None):
     blocks = list(_blocks(recipe))
     if blocks and all(name in (ENGINE, "GPTQModifier") for _, _, name, _ in blocks):
         return recipe, None
+    # The post-processor alone needs no translation and runs as on the legacy backend.
+    if [name for _, _, name, _ in blocks] == ["mixedPrecisionModifier"]:
+        return recipe, None
     expanded = expand_legacy_route(recipe, route)
     blocks = list(_blocks(expanded))
     chain = [name for _, _, name, _ in blocks]
@@ -107,7 +110,8 @@ def translate_legacy_recipe(recipe, model_path, *, route=None):
             or len({(stage, group) for stage, group, _, _ in blocks}) != 1):
         raise ValueError(
             f"legacy compatibility does not support chain {chain!r}; only a single "
-            "generalDay0Modifier, generalDay0Modifier + mixedPrecisionModifier, "
+            "generalDay0Modifier, a single mixedPrecisionModifier, "
+            "generalDay0Modifier + mixedPrecisionModifier, "
             "int4DequantModifier + generalDay0Modifier, a single dequantModifier, "
             "dequantModifier + fp8BasedDay0Modifier, dequantModifier + generalDay0Modifier, "
             "a single nvfp4DequantModifier or nvfp4DequantModifier + "
