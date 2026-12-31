@@ -373,10 +373,13 @@ def build_conversion(checkpoint_runtime, recipe_factory, monkeypatch):
             }}}
         else:
             raise ValueError(backend)
+        backend_options = {"legacy_backend": "legacy"} if backend == "legacy" else {}
         args = ModelArguments(model_name="QLeanTestModel", model_path=str(case.path),
-                              save_path=str(case.output))
+                              save_path=str(case.output), **backend_options)
         argv = ["qlean", "--model_name", args.model_name, "--model_path", args.model_path,
                 "--save_path", args.save_path]
+        if backend == "legacy":
+            argv.extend(["--legacy-backend", args.legacy_backend])
         if auto_output_format is None:
             recipe_path = case.output.parent / "recipe.yaml"
             recipe_path.write_text(yaml.safe_dump(recipe, sort_keys=False), encoding="utf-8")

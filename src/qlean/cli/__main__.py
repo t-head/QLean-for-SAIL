@@ -347,8 +347,11 @@ def main():
     options_group.add_argument(
         "--legacy-backend",
         choices=["legacy", "engine"],
-        default="legacy",
-        help="how a legacy recipe runs: legacy keeps the legacy implementation (default); engine explicitly enables the compatibility translation",
+        default="engine",
+        help="engine (default) translates legacy recipes; legacy skips translation. "
+             "Legacy recipes on the engine backend: Start with a separate, empty or "
+             "not-yet-created --save_path. Resume in the same directory only if it has "
+             "a valid, matching fingerprint.",
     )
 
     calibration_group = parser.add_argument_group("Calibration Data (GPTQ)")
