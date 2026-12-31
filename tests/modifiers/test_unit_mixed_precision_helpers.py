@@ -6,6 +6,7 @@
 """Pure-function helpers of the mixedPrecision modifier against handwritten expectations."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -260,3 +261,71 @@ def test_copy_w8a8_files_copies_only_non_replacement_files(tmp_path):
 
     with pytest.raises(Exception, match="does not exist"):
         module.copy_w8a8_files(str(dst), str(tmp_path / "missing"), {})
+
+
+@pytest.mark.cpu
+def test_copy_w8a8_files_skips_checkpoint_bookkeeping(tmp_path):
+    module = _module()
+
+    src = tmp_path / "w8a8"
+    dst = tmp_path / "target"
+    (src / "qlean_verify").mkdir(parents=True)
+    (src / "config.json").write_text("{}")
+    (src / "qlean_config.json").write_text("{}")
+    (src / ".qlean_engine_fingerprint.json").write_text("{}")
+    (src / "qlean_verify" / "shard.csv").write_text("scheme,tensors\n")
+
+    module.copy_w8a8_files(str(dst), str(src), {})
+
+    assert (dst / "config.json").is_file()
+    assert not (dst / "qlean_verify").exists()
+    assert not (dst / "qlean_config.json").exists()
+    assert not (dst / ".qlean_engine_fingerprint.json").exists()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("relation", ["same", "inside", "parent", "alias"])
+def test_on_initialize_rejects_mix_path_overlapping_model_path(tmp_path, relation):
+    source, mix = tmp_path / "src", tmp_path / "mix"
+    if relation == "same":
+        mix = source
+    elif relation == "inside":
+        mix = source / "mix"
+    elif relation == "parent":
+        mix = tmp_path
+    else:
+        (tmp_path / "link").symlink_to(source, target_is_directory=True)
+        mix = tmp_path / "link"
+    state = SimpleNamespace(mix_path=str(mix), save_path=str(tmp_path / "out"),
+                            model=SimpleNamespace(path=str(source)))
+
+    with pytest.raises(ValueError, match="must not overlap --model_path"):
+        _module().mixedPrecisionModifier(layers=["0"], num_layers=1).on_initialize(state)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("relation", ["same", "inside", "parent"])
+def test_on_initialize_rejects_mix_path_overlapping_save_path(tmp_path, relation):
+    save, mix = tmp_path / "out" / "q", tmp_path / "mix"
+    if relation == "same":
+        mix = save
+    elif relation == "inside":
+        mix = save / "mix"
+    else:
+        mix = save.parent   # contains --save_path but not --model_path
+    state = SimpleNamespace(mix_path=str(mix), save_path=str(save),
+                            model=SimpleNamespace(path=str(tmp_path / "src")))
+
+    with pytest.raises(ValueError, match="must not overlap --save_path"):
+        _module().mixedPrecisionModifier(layers=["0"], num_layers=1).on_initialize(state)
+
+
+@pytest.mark.cpu
+def test_on_initialize_accepts_separate_mix_path(tmp_path):
+    state = SimpleNamespace(mix_path=str(tmp_path / "mix"), save_path=str(tmp_path / "out"),
+                            model=SimpleNamespace(path=str(tmp_path / "src")))
+
+    modifier = _module().mixedPrecisionModifier(layers=["0"], num_layers=1)
+    modifier.on_initialize(state)
+    assert modifier.initialized_ is True
+

@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def _run(source, recipe, output, backend, *, verify=None, success=True,
-         model_name="QLeanTestModel", output_format=None):
+         model_name="QLeanTestModel", output_format=None, mix_path=None):
     if recipe is None and output_format is None:
         raise ValueError("the automatic CLI must specify output_format")
     if recipe is not None and output_format is not None:
@@ -33,6 +33,8 @@ def _run(source, recipe, output, backend, *, verify=None, success=True,
     else:
         # No input-format is passed; this covers both the real input detection and the builtin recipe selection.
         argv.extend(["--output-format", output_format])
+    if mix_path is not None:
+        argv.extend(["--mix_path", str(mix_path)])
     if verify is not None:
         argv.extend(["--verify", verify])
     env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
@@ -115,6 +117,85 @@ def test_legacy_cli_bit_exact_verify_resume_and_repair(checkpoint_factory, tmp_p
     _compare(reference, candidate)
     _verify(case.path, candidate, expected)
     assert recipe.read_bytes() == before
+
+
+def test_engine_quantization_preserves_legacy_mixed_postprocess(checkpoint_factory, tmp_path):
+    import torch
+
+    case = checkpoint_factory(custom_shards=[{
+        "model.layers.0.proj.weight": torch.arange(24, dtype=torch.bfloat16).reshape(3, 8),
+    }, {
+        "model.layers.1.proj.weight": -torch.arange(24, dtype=torch.bfloat16).reshape(3, 8),
+    }])
+    recipe = tmp_path / "mixed.yaml"
+    recipe.write_text(json.dumps({"quant_stage": {"quant_modifiers": {
+        "generalDay0Modifier": {"scheme": "W8A8", "ignore": []},
+        "mixedPrecisionModifier": {"layers": ["0"], "num_layers": 2},
+    }}}))
+    reference, reference_mix = tmp_path / "reference", tmp_path / "reference-mix"
+    candidate, candidate_mix = tmp_path / "candidate", tmp_path / "candidate-mix"
+    _run(case.path, recipe, reference, "legacy", mix_path=reference_mix)
+    # --verify bound writes save_path/qlean_verify; the mixed output must not pick it up.
+    _run(case.path, recipe, candidate, "engine", mix_path=candidate_mix, verify="bound")
+    assert (candidate / "qlean_verify").is_dir() and not (candidate_mix / "qlean_verify").exists()
+
+    report = _compare(reference_mix, candidate_mix, config_equal=False)
+    assert report["tensors_equal"]
+    for output in (reference_mix, candidate_mix):
+        config = json.loads((output / "config.json").read_text())
+        assert config["quantization_config"]["mix_layer"] == [0]
+    metadata = json.loads((candidate / "qlean_config.json").read_text())
+    # Each directory lists only the steps that produced the weights in it.
+    assert metadata["modifier_chain"] == ["GeneralQuantEngineModifier"]
+    assert metadata["recipe_content"]["quant_stage"]["quant_modifiers"]["mixedPrecisionModifier"]
+    assert metadata["legacy_compat"]["retained_modifiers"] == ["mixedPrecisionModifier"]
+    assert metadata["legacy_compat"]["output_contract"] == {
+        "kind": "mixed_precision_legacy_postprocess"}
+    mix_metadata = json.loads((candidate_mix / "qlean_config.json").read_text())
+    # Both records hold the full recipe; only modifier_chain differs.
+    assert mix_metadata["modifier_chain"] == ["mixedPrecisionModifier"]
+    assert mix_metadata["recipe_content"] == metadata["recipe_content"]
+    assert mix_metadata["scheme"] is None and "legacy_compat" not in mix_metadata
+
+
+def test_engine_mixed_only_recipe_describes_mix_directory(checkpoint_factory, tmp_path):
+    import torch
+    from safetensors import safe_open
+
+    layer0 = torch.arange(24, dtype=torch.bfloat16).reshape(3, 8)
+    case = checkpoint_factory(custom_shards=[{
+        "model.layers.0.proj.weight": layer0,
+    }, {
+        "model.layers.1.proj.weight": -torch.arange(24, dtype=torch.bfloat16).reshape(3, 8),
+    }])
+    quant = tmp_path / "quant.yaml"
+    quant.write_text(json.dumps({"quant_stage": {"quant_modifiers": {
+        "generalDay0Modifier": {"scheme": "W8A8", "ignore": []},
+    }}}))
+    mixed = tmp_path / "mixed-only.yaml"
+    mixed.write_text(json.dumps({"quant_stage": {"quant_modifiers": {
+        "mixedPrecisionModifier": {"layers": ["0"], "num_layers": 2},
+    }}}))
+    # A mixed-only run assembles --mix_path from an already-quantized --save_path, which
+    # already holds the engine bookkeeping and the --verify bound reports.
+    save, mix = tmp_path / "save", tmp_path / "mix"
+    _run(case.path, quant, save, "engine", verify="bound")
+    quant_metadata = (save / "qlean_config.json").read_bytes()
+    _run(case.path, mixed, save, "engine", mix_path=mix)
+
+    # The mixed-only run leaves the quantized directory untouched and describes the mixed one.
+    assert (save / "qlean_config.json").read_bytes() == quant_metadata
+    for name in ("qlean_verify", ".qlean_engine_fingerprint.json"):
+        assert (save / name).exists() and not (mix / name).exists(), name
+    mix_metadata = json.loads((mix / "qlean_config.json").read_text())
+    assert mix_metadata["modifier_chain"] == ["mixedPrecisionModifier"]
+    # A mixed-only recipe has nothing else, so its full recipe is the mixed step alone.
+    assert mix_metadata["recipe_content"] == {"quant_stage": {"quant_modifiers": {
+        "mixedPrecisionModifier": {"layers": ["0"], "num_layers": 2}}}}
+    assert json.loads((mix / "config.json").read_text())["quantization_config"]["mix_layer"] == [0]
+    key = "model.layers.0.proj.weight"
+    shard = mix / json.loads((mix / "model.safetensors.index.json").read_text())["weight_map"][key]
+    assert torch.equal(safe_open(shard, "pt").get_tensor(key), layer0)
 
 
 def test_general_engine_config_normalizes_ignore_and_syncs_text_config(checkpoint_factory, tmp_path):

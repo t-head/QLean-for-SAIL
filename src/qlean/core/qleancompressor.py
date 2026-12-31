@@ -25,6 +25,30 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+_MIXED_MODIFIER = "mixedPrecisionModifier"
+
+
+def _split_mixed_metadata(meta: dict) -> tuple[dict | None, dict | None]:
+    """Split recipe metadata into the --save_path part and the --mix_path part.
+
+    Returns (quant_meta, mixed_meta); a side is None when no modifier of that kind ran.
+    recipe_content stays the full recipe of the run in both parts.
+    """
+    names = meta["modifier_names"]
+    quant_names = [name for name in names if name != _MIXED_MODIFIER]
+    mixed_names = [name for name in names if name == _MIXED_MODIFIER]
+
+    quant_meta = None
+    if quant_names:
+        quant_meta = {**meta, "modifier_names": quant_names}
+
+    mixed_meta = None
+    if mixed_names:
+        mixed_meta = {key: value for key, value in meta.items() if key != "legacy_compat"}
+        mixed_meta["modifier_names"] = mixed_names
+        mixed_meta["scheme"] = None
+    return quant_meta, mixed_meta
+
 
 class QLeanCompressor(EventMixin, SingletonMixin):
     """Load a model and run recipe modifiers to write a converted checkpoint."""
@@ -128,19 +152,29 @@ class QLeanCompressor(EventMixin, SingletonMixin):
             pipeline = get_pipeline_from_modifiers(self.modifiers)
             pipeline(self.state.model, self.dataloader, other_args)
 
-            compat = self._quant_meta.get("legacy_compat")
-            if compat is not None:
-                from qlean.core.legacy_outputs import finalize_legacy_config
-                finalize_legacy_config(self.state.save_path, compat)
+            # Each output directory gets a qlean_config.json listing only the steps
+            # that produced the weights in it. A mixed-only run leaves --save_path untouched.
+            quant_meta, mixed_meta = _split_mixed_metadata(self._quant_meta)
+            if quant_meta is not None:
+                compat = quant_meta.get("legacy_compat")
+                if compat is not None:
+                    from qlean.core.legacy_outputs import finalize_legacy_config
+                    finalize_legacy_config(self.state.save_path, compat)
 
-            # Remove unsupported scale_dtype and zp_dtype fields from compressed-tensors config.
-            remove_unsupported_fields(self.state.save_path)
+                # Remove unsupported scale_dtype and zp_dtype fields from compressed-tensors config.
+                remove_unsupported_fields(self.state.save_path)
 
-            save_qlean_metadata(
-                save_path=self.state.save_path,
-                model_args=self._model_args,
-                **self._quant_meta,
-            )
+                save_qlean_metadata(
+                    save_path=self.state.save_path,
+                    model_args=self._model_args,
+                    **quant_meta,
+                )
+            if mixed_meta is not None:
+                save_qlean_metadata(
+                    save_path=self.state.mix_path,
+                    model_args=self._model_args,
+                    **mixed_meta,
+                )
             return
 
         from qlean.core.gptq_workflow import run_gptq_post_train
