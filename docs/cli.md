@@ -21,7 +21,9 @@ qlean --model_name MODEL --model_path DIR --save_path DIR [options]
 | `--recipe` | Auto-select | Path to a custom Recipe YAML |
 | `--log-level` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 | `--verify` | follow Recipe | `off` / `bound`. Overrides `verify` in the Recipe; applies only to `GeneralQuantEngineModifier`. See [verification.md](verification.md). |
-| `--legacy-backend` | `legacy` | `legacy` / `engine`. With `engine`, a legacy recipe is translated into a `GeneralQuantEngineModifier` recipe and runs on the general quantization engine; the default keeps the legacy implementation. |
+| `--legacy-backend` | `engine` | `engine` translates supported legacy recipes, whether selected automatically or passed with `--recipe`. Use `--legacy-backend legacy` to skip translation and keep the old implementation for legacy recipes. |
+
+Whether a recipe is legacy depends on the modifiers in its YAML (for example, `generalDay0Modifier` is legacy and `GeneralQuantEngineModifier` is native), not on whether the recipe is built in or hand-written.
 
 ## Helper Commands
 
@@ -62,6 +64,20 @@ The INT4 checkpoint uses QLean's A8W4 weight layout, packed by the existing pure
 
 ## Output Directory Rules
 
-`--save_path` must not be the same as, or nested inside/around, `--model_path`, including through symlinks; GPTQ checks this before calibration. GeneralQuantEngine conversions resume by default; any config change alters the fingerprint and reprocesses the affected shards.
+Keep `--save_path` separate from `--model_path`: the resolved paths must not be the same or contain one another. GPTQ checks for overlap before calibration.
+
+### Start a new run
+
+When running a legacy recipe on the engine for the first time, use a `--save_path` that is empty or does not yet exist. Use a different output directory when switching backends.
+
+### Resume an engine run
+
+Engine conversions resume by default. Reuse the same `--save_path`; it must contain a valid `.qlean_engine_fingerprint.json` that matches the current run. QLean reuses shards that pass its checks and recomputes missing or invalid ones. When verification is enabled, reused shards must also have valid verification records.
+
+If the run cannot resume and weight shards already exist, QLean asks before clearing them by default. With that default, a non-interactive run stops without clearing the shards. Choose a new output directory if you want to keep them.
+
+These rules apply to engine outputs in `--save_path`, not to `--mix_path` or GPTQ.
+
+### Export custom GPTQ checkpoints
 
 Custom A8W4 (`GPTQ_INT4`) and channel INT8 (`GPTQ_INT8`, final format `w8a8_int8`) export require a fresh weights directory. An absent directory or an existing directory without checkpoint weight files or weight-index artifacts is allowed; an existing checkpoint cannot be resumed or overwritten. This also applies when an explicit recipe selects either custom contract, but does not change the MXFP4 or group/block save paths. Use a new output directory rather than deleting or overwriting source weights.

@@ -289,7 +289,7 @@ def test_bf16_to_extended_format_checkpoint(checkpoint_factory, build_conversion
                                 primary_scheme=scheme, scale_naming=naming)
     else:
         recipe = recipe_factory(modifier="generalDay0Modifier", scheme=scheme, ignore=["lm_head"])
-    conversion = build_conversion(case, custom_recipe=recipe)
+    conversion = build_conversion(case, backend=backend, custom_recipe=recipe)
     expected, source_of = dict(copies), {name: name for name in copies}
     for name, factor in (("x.weight", 1), ("y.weight", 2)):
         if scheme == "MXFP4":

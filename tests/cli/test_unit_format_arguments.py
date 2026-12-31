@@ -126,7 +126,7 @@ def test_legacy_backend_reaches_model_arguments(monkeypatch, backend):
         argv.extend(["--legacy-backend", backend])
     monkeypatch.setattr(sys, "argv", argv)
     cli.main()
-    assert received[0][0].legacy_backend == (backend or "legacy")
+    assert received[0][0].legacy_backend == (backend or "engine")
 
 
 def test_invalid_legacy_backend_fails_before_loading(monkeypatch):

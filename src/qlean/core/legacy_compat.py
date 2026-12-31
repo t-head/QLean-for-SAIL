@@ -79,11 +79,11 @@ def expand_legacy_route(recipe, route):
 
 def translate_legacy_recipe(recipe, model_path, *, route=None):
     """Return (final recipe, translation record); a native new recipe returns an empty record."""
-    blocks = list(_blocks(recipe))
-    if blocks and all(name in (ENGINE, "GPTQModifier") for _, _, name, _ in blocks):
+    names = tuple(name for _, _, name, _ in _blocks(recipe))
+    if names and all(name in (ENGINE, "GPTQModifier") for name in names):
         return recipe, None
-    # The post-processor alone needs no translation and runs as on the legacy backend.
-    if [name for _, _, name, _ in blocks] == ["mixedPrecisionModifier"]:
+    # Mixed post-processing needs no translation on its own or after the native engine.
+    if names in (("mixedPrecisionModifier",), (ENGINE, "mixedPrecisionModifier")):
         return recipe, None
     expanded = expand_legacy_route(recipe, route)
     blocks = list(_blocks(expanded))

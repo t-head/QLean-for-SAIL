@@ -19,15 +19,16 @@ pytestmark = [pytest.mark.integration, pytest.mark.gpu]
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _run(source, recipe, output, backend, *, verify=None, success=True,
+def _run(source, recipe, output, backend=None, *, verify=None, success=True,
          model_name="QLeanTestModel", output_format=None, mix_path=None):
     if recipe is None and output_format is None:
         raise ValueError("the automatic CLI must specify output_format")
     if recipe is not None and output_format is not None:
         raise ValueError("an explicit recipe and the automatic CLI test parameters must be separate")
     argv = [sys.executable, "-B", "-m", "qlean.cli", "--model_name", model_name,
-            "--model_path", str(source), "--save_path", str(output),
-            "--legacy-backend", backend]
+            "--model_path", str(source), "--save_path", str(output)]
+    if backend is not None:
+        argv.extend(["--legacy-backend", backend])
     if recipe is not None:
         argv.extend(["--recipe", str(recipe)])
     else:
@@ -38,7 +39,8 @@ def _run(source, recipe, output, backend, *, verify=None, success=True,
     if verify is not None:
         argv.extend(["--verify", verify])
     env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-    result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=180)
+    result = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=180)
     assert (result.returncode == 0) == success, result.stdout + result.stderr
     return result
 
@@ -92,7 +94,7 @@ def test_legacy_cli_bit_exact_verify_resume_and_repair(checkpoint_factory, tmp_p
     before = recipe.read_bytes()
     reference, candidate = tmp_path / "reference", tmp_path / "candidate"
     _run(case.path, recipe, reference, "legacy")
-    _run(case.path, recipe, candidate, "engine", verify="bound")
+    _run(case.path, recipe, candidate, verify="bound")
     report = _compare(reference, candidate)
     assert report["coverage"] == 1 and report["compared_tensors"] == 8
     assert report["tensors_equal"] and report["config_equal"]
@@ -101,14 +103,17 @@ def test_legacy_cli_bit_exact_verify_resume_and_repair(checkpoint_factory, tmp_p
     assert old_meta["modifier_chain"] == ["generalDay0Modifier"]
     assert "legacy_compat" not in old_meta
     assert new_meta["modifier_chain"] == ["GeneralQuantEngineModifier"]
+    assert "--legacy-backend" not in new_meta["cli_args"]
+    assert new_meta["legacy_compat"]["entry"] == "explicit"
     assert new_meta["legacy_compat"]["effective_recipe"] == new_meta["recipe_content"]
     assert new_meta["legacy_compat"]["original_recipe"] == json.loads(recipe.read_text())
     assert (candidate / "tokenizer_config.json").read_bytes() == (reference / "tokenizer_config.json").read_bytes()
     expected = ["model.proj.weight", "model.other.weight"]
     _verify(case.path, candidate, expected)
-    fingerprints = {p.name: p.stat().st_mtime_ns for p in candidate.glob("*.safetensors")}
-    _run(case.path, recipe, candidate, "engine", verify="bound")
-    assert fingerprints == {p.name: p.stat().st_mtime_ns for p in candidate.glob("*.safetensors")}
+    mtimes = {p.name: p.stat().st_mtime_ns for p in candidate.glob("*.safetensors")}
+    resumed = _run(case.path, recipe, candidate, "engine", verify="bound")
+    assert "Fingerprint matches; resuming" in resumed.stdout + resumed.stderr
+    assert mtimes == {p.name: p.stat().st_mtime_ns for p in candidate.glob("*.safetensors")}
     _compare(reference, candidate)
     _verify(case.path, candidate, expected)
     broken = candidate / case.shard_names[0]
@@ -233,6 +238,20 @@ def test_unsupported_recipe_fails_before_writing_checkpoint(checkpoint_factory, 
     output = tmp_path / "candidate"
     result = _run(case.path, recipe, output, "engine", success=False)
     assert "rotation" in result.stderr + result.stdout
+    assert not list(output.rglob("*.safetensors"))
+
+
+def test_default_rejects_migrated_legacy_chain_without_fallback(checkpoint_factory, tmp_path):
+    case = checkpoint_factory()
+    recipe = tmp_path / "migrated.yaml"
+    recipe.write_text(json.dumps({"quant_stage": {"quant_modifiers": {
+        "dpskV4mixDequantModifier": {}, "dpskV4mixGeneralDay0Modifier": {},
+    }}}))
+    output = tmp_path / "candidate"
+    result = _run(case.path, recipe, output, success=False)
+    message = result.stderr + result.stdout
+    assert "has been migrated to the new engine recipe" in message
+    assert "configs/day0/DeepSeek-V4-Flash-0731.yaml" in message
     assert not list(output.rglob("*.safetensors"))
 
 

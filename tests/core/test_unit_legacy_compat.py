@@ -10,6 +10,7 @@ import fnmatch
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -179,6 +180,7 @@ def test_missing_scheme_is_not_invented(recipe):
 @pytest.mark.parametrize("chain", [
     ["fp8BasedDay0Modifier", "dequantModifier"],
     ["mixedPrecisionModifier", "generalDay0Modifier"],
+    ["mixedPrecisionModifier", "GeneralQuantEngineModifier"],
     ["generalDay0Modifier", "GeneralQuantEngineModifier"],
 ])
 def test_unsupported_chain_rejected_atomically(recipe, chain):
@@ -368,7 +370,7 @@ def test_entry_translation_verify_metadata(source, recipe, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("entry", ["auto", "recipe"])
-def test_engine_entries_translate_without_instantiating_old_modifiers(
+def test_default_engine_translates_without_instantiating_old_modifiers(
         source, recipe, tmp_path, monkeypatch, factory_probe, entry):
     from qlean.args import ModelArguments
     from qlean.core import utils
@@ -377,7 +379,8 @@ def test_engine_entries_translate_without_instantiating_old_modifiers(
     path.write_text(json.dumps(recipe))
     args = ModelArguments("Toy", str(source), str(tmp_path / "out"),
                           recipe=None if entry == "auto" else str(path),
-                          input_format="BF16", legacy_backend="engine")
+                          input_format="BF16")
+    assert args.legacy_backend == "engine"
     if entry == "auto":
         monkeypatch.setattr(utils, "resolve_recipe", lambda *a: path)
     _, meta = utils.get_modifiers_from_recipe("day0", args)
@@ -416,26 +419,26 @@ def test_auto_fp8_chain_moves_ignore_to_quant_stage(
         "legacy_ignore", "legacy_fp8_weights", "fallback"]
 
 
-def test_default_backend_is_legacy_and_explicit_engine_translates(
-        source, recipe, tmp_path, recipe_factory, factory_probe):
+@pytest.mark.parametrize("missing_backend", [False, True], ids=["explicit-legacy", "missing-backend"])
+def test_legacy_backend_skips_translation_without_changing_native_recipes(
+        source, recipe, tmp_path, recipe_factory, factory_probe, missing_backend):
     from qlean.args import ModelArguments
     from qlean.core import utils
 
     path = tmp_path / "old.yaml"
     path.write_text(json.dumps(recipe))
-    args = ModelArguments("Toy", str(source), str(tmp_path / "out"), recipe=str(path))
-    assert args.legacy_backend == "legacy"
+    args = ModelArguments("Toy", str(source), str(tmp_path / "out"),
+                          recipe=str(path), legacy_backend="legacy")
+    if missing_backend:
+        args = SimpleNamespace(**{k: v for k, v in vars(args).items() if k != "legacy_backend"})
+        assert not hasattr(args, "legacy_backend")
     _, meta = utils.get_modifiers_from_recipe("day0", args)
     assert factory_probe == ["generalDay0Modifier"] and "legacy_compat" not in meta
-    args.legacy_backend = "engine"
+
+    path.write_text(json.dumps(recipe_factory()))
     _, meta = utils.get_modifiers_from_recipe("day0", args)
     assert factory_probe == ["generalDay0Modifier", "GeneralQuantEngineModifier"]
-    assert meta["legacy_compat"]["entry"] == "explicit"
-    assert meta["legacy_compat"]["chain"] == ["generalDay0Modifier"]
-    path.write_text(json.dumps(recipe_factory()))
-    args.legacy_backend = "legacy"
-    _, meta = utils.get_modifiers_from_recipe("day0", args)
-    assert factory_probe[-1] == "GeneralQuantEngineModifier" and "legacy_compat" not in meta
+    assert "legacy_compat" not in meta
 
 
 @pytest.mark.parametrize("name", [
@@ -459,6 +462,28 @@ def test_builtin_mixed_recipes_keep_postprocessor(name):
     assert modifiers["GeneralQuantEngineModifier"]["primary_scheme"] == "W8A8"
     assert modifiers["mixedPrecisionModifier"] == original
     assert record["retained_modifiers"] == ["mixedPrecisionModifier"]
+
+
+def test_default_preserves_native_engine_mixed_recipe(tmp_path, recipe_factory, factory_probe):
+    from qlean.args import ModelArguments
+    from qlean.core import utils
+
+    recipe = recipe_factory()
+    modifiers = recipe["quant_stage"]["quant_modifiers"]
+    modifiers["mixedPrecisionModifier"] = {"layers": ["0"], "num_layers": 2}
+    path = tmp_path / "native-mixed.yaml"
+    path.write_text(json.dumps(recipe))
+    args = ModelArguments(
+        "Toy", str(tmp_path / "source"), str(tmp_path / "out"), recipe=str(path),
+        mix_path=str(tmp_path / "mix"),
+    )
+    assert args.legacy_backend == "engine"
+
+    _, meta = utils.get_modifiers_from_recipe("day0", args)
+
+    assert factory_probe == meta["modifier_names"] == list(modifiers)
+    assert meta["recipe_content"] == recipe
+    assert "legacy_compat" not in meta
 
 
 def test_engine_keeps_mixed_postprocessor(source, tmp_path, factory_probe):
@@ -492,7 +517,7 @@ def test_engine_keeps_mixed_postprocessor(source, tmp_path, factory_probe):
     }
 
 
-def test_auto_engine_keeps_mixed_postprocessor(
+def test_automatic_default_keeps_mixed_postprocessor(
         source, tmp_path, monkeypatch, factory_probe):
     from qlean.args import ModelArguments
     from qlean.core import utils
@@ -506,7 +531,6 @@ def test_auto_engine_keeps_mixed_postprocessor(
     args = ModelArguments(
         "Toy", str(source), str(tmp_path / "out"), input_format="BF16",
         output_format="INT8_W8A8", mix_path=str(tmp_path / "mix"),
-        legacy_backend="engine",
     )
     mods, meta = utils.get_modifiers_from_recipe("day0", args)
 
@@ -519,7 +543,7 @@ def test_auto_engine_keeps_mixed_postprocessor(
     assert record["retained_modifiers"] == ["mixedPrecisionModifier"]
 
 
-def test_default_legacy_keeps_mixed_recipe_on_old_modifiers(source, tmp_path, factory_probe):
+def test_explicit_legacy_keeps_mixed_recipe_on_old_modifiers(source, tmp_path, factory_probe):
     from qlean.args import ModelArguments
     from qlean.core import utils
 
@@ -528,7 +552,8 @@ def test_default_legacy_keeps_mixed_recipe_on_old_modifiers(source, tmp_path, fa
         "generalDay0Modifier": {"scheme": "W8A8"},
         "mixedPrecisionModifier": {"layers": ["0-1"], "num_layers": 2},
     }}}))
-    args = ModelArguments("Toy", str(source), str(tmp_path / "out"), recipe=str(path))
+    args = ModelArguments("Toy", str(source), str(tmp_path / "out"),
+                          recipe=str(path), legacy_backend="legacy")
     _, meta = utils.get_modifiers_from_recipe("day0", args)
     assert factory_probe == ["generalDay0Modifier", "mixedPrecisionModifier"]
     assert "legacy_compat" not in meta
@@ -554,23 +579,29 @@ def test_engine_runs_postprocessor_only_recipe_unchanged(source, tmp_path, facto
     assert "legacy_compat" not in meta
 
 
-@pytest.mark.parametrize("target_kind", ["same", "inside-source", "parent", "old-output"])
+@pytest.mark.parametrize("target_kind", ["same", "inside-source", "parent", "symlink", "old-output"])
 def test_unsafe_outputs_fail_before_factory(source, recipe, tmp_path, factory_probe, target_kind):
     from qlean.args import ModelArguments
     from qlean.core import utils
 
     targets = {"same": source, "inside-source": source / "out", "parent": source.parent,
-               "old-output": tmp_path / "old-output"}
+               "symlink": tmp_path / "alias", "old-output": tmp_path / "old-output"}
     target = targets[target_kind]
+    message = "not to contain each other"
+    if target_kind == "symlink":
+        target.symlink_to(source, target_is_directory=True)
     if target_kind == "old-output":
         target.mkdir()
-        (target / "config.json").write_text("{}")
+        (target / "model.safetensors").write_bytes(b"legacy weights")
+        message = "no engine fingerprint"
     path = tmp_path / "old.yaml"
     path.write_text(json.dumps(recipe))
-    args = ModelArguments("Toy", str(source), str(target), recipe=str(path), legacy_backend="engine")
-    with pytest.raises(ValueError):
+    args = ModelArguments("Toy", str(source), str(target), recipe=str(path))
+    with pytest.raises(ValueError, match=message):
         utils.get_modifiers_from_recipe("day0", args)
     assert not factory_probe
+    if target_kind == "old-output":
+        assert {p.name: p.read_bytes() for p in target.iterdir()} == {"model.safetensors": b"legacy weights"}
 
 
 @pytest.mark.parametrize("scheme,output_format", [("FP8_BLOCK", "FP8_BLOCK"),

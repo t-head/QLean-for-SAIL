@@ -204,14 +204,13 @@ A recipe with `mixedPrecisionModifier` needs both `--save_path` and `--mix_path`
 
 Both records hold the full recipe of the run in `recipe_content`, while `modifier_chain` lists only the steps that produced the weights in the directory holding the record (the quantization modifier in `--save_path`, `mixedPrecisionModifier` in `--mix_path`). To apply `mixedPrecisionModifier` on its own, point `--save_path` at an already quantized model and pass a recipe with only `mixedPrecisionModifier`; the quantized directory is then left untouched.
 
-The built-in recipe for `Qwen/Qwen3-235B-A22B` uses `mixedPrecisionModifier` with `layers: ['88', '89', '92-93']`, so those four layers stay in the source precision. By default the quantization step of that recipe runs the legacy implementation; with `--legacy-backend engine` it runs on the engine and `mixedPrecisionModifier` stays unchanged. Both backends produce identical tensors in both directories.
+The built-in recipe for `Qwen/Qwen3-235B-A22B` uses `mixedPrecisionModifier` with `layers: ['88', '89', '92-93']`, so those four layers stay in the source precision. The quantization step runs on the engine by default. To use the legacy implementation for quantization, pass `--legacy-backend legacy`. The `mixedPrecisionModifier` post-processing step is unchanged on either backend. Both backends produce identical tensors in both directories.
 
 ```bash
 qlean --model_name Qwen/Qwen3-235B-A22B \
       --model_path /path/to/Qwen3-235B-A22B \
       --save_path /path/to/Qwen3-235B-A22B-W8A8 \
-      --mix_path /path/to/Qwen3-235B-A22B-W8A8-mixed \
-      --legacy-backend engine
+      --mix_path /path/to/Qwen3-235B-A22B-W8A8-mixed
 ```
 
 ## Checking What Ran
